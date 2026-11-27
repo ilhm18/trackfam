@@ -1,0 +1,6 @@
+{
+  "name": "LacakKita — Pantau Lokasi Real-Time Berbasis Izin",
+  "description": "Aplikasi web pemantauan lokasi keluarga dan teman secara real-time berbasis izin dengan integrasi Google Maps Platform, geofencing zona aman, rute langsung, dan notifikasi GPS akurat.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
