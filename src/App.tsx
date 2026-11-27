@@ -2818,6 +2818,7 @@ export default function App() {
               routeDestination={routeDestination}
               routeTargetName={routeTargetMember?.name ?? null}
               travelMode={travelMode}
+              useFallbackMap={gmpQuotaExceeded || !GOOGLE_MAPS_API_KEY}
               onSelectMember={(id) => setSelectedMemberId(id || null)}
               onSelectGeofence={(id) => setSelectedGeofenceId(id || null)}
               onMapClickLocation={(pt) => void handleMapClickLocation(pt)}

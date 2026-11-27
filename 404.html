@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LacakKita — Pantau Lokasi Real-Time Berbasis Izin</title>
+    <meta name="description" content="Aplikasi web pemantauan lokasi keluarga dan teman secara real-time berbasis izin dengan integrasi Google Maps Platform, geofencing zona aman, rute langsung, dan notifikasi GPS akurat." />
+    <meta property="og:title" content="LacakKita — Pantau Lokasi Real-Time Berbasis Izin" />
+    <meta property="og:description" content="Aplikasi web pemantauan lokasi keluarga dan teman secara real-time berbasis izin dengan integrasi Google Maps Platform, geofencing zona aman, rute langsung, dan notifikasi GPS akurat." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-slate-50 text-slate-900 antialiased selection:bg-sky-500 selection:text-white">
+    <div id="root"></div>
+    <script id="vite-dev-entry" type="module" src="/src/main.tsx"></script>
+    <script>
+      (function () {
+        var devScript = document.getElementById('vite-dev-entry');
+        if (!devScript) return;
+        var isStaticHost =
+          window.location.hostname.endsWith('.github.io') ||
+          window.location.protocol === 'file:';
+        var loadedFallback = false;
+        function loadPrebuiltBundle() {
+          if (loadedFallback) return;
+          loadedFallback = true;
+          var link = document.createElement('link');
+          link.rel = 'stylesheet';
+          link.href = './public/bundle/trackfam.css';
+          document.head.appendChild(link);
+
+          var script = document.createElement('script');
+          script.type = 'module';
+          script.src = './public/bundle/trackfam.js';
+          document.body.appendChild(script);
+        }
+        if (isStaticHost) {
+          loadPrebuiltBundle();
+        } else {
+          devScript.addEventListener('error', loadPrebuiltBundle);
+        }
+      })();
+    </script>
+  </body>
+</html>

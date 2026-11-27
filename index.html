@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="id" class="dark">
+<html lang="id">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -13,8 +13,36 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   </head>
-  <body class="bg-slate-950 text-slate-100 antialiased selection:bg-sky-500 selection:text-white">
+  <body class="bg-slate-50 text-slate-900 antialiased selection:bg-sky-500 selection:text-white">
     <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <script id="vite-dev-entry" type="module" src="/src/main.tsx"></script>
+    <script>
+      (function () {
+        var devScript = document.getElementById('vite-dev-entry');
+        if (!devScript) return;
+        var isStaticHost =
+          window.location.hostname.endsWith('.github.io') ||
+          window.location.protocol === 'file:';
+        var loadedFallback = false;
+        function loadPrebuiltBundle() {
+          if (loadedFallback) return;
+          loadedFallback = true;
+          var link = document.createElement('link');
+          link.rel = 'stylesheet';
+          link.href = './public/bundle/trackfam.css';
+          document.head.appendChild(link);
+
+          var script = document.createElement('script');
+          script.type = 'module';
+          script.src = './public/bundle/trackfam.js';
+          document.body.appendChild(script);
+        }
+        if (isStaticHost) {
+          loadPrebuiltBundle();
+        } else {
+          devScript.addEventListener('error', loadPrebuiltBundle);
+        }
+      })();
+    </script>
   </body>
 </html>

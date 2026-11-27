@@ -26,6 +26,25 @@ export default defineConfig(({command}) => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          const distBundleDir = path.resolve(distDir, 'assets');
+          const publicBundleDir = path.resolve(__dirname, 'public/bundle');
+          if (fs.existsSync(distBundleDir)) {
+            fs.mkdirSync(publicBundleDir, {recursive: true});
+            const files = fs.readdirSync(distBundleDir);
+            for (const f of files) {
+              if (f.startsWith('index-') && f.endsWith('.js')) {
+                fs.copyFileSync(
+                  path.resolve(distBundleDir, f),
+                  path.resolve(publicBundleDir, 'trackfam.js')
+                );
+              } else if (f.startsWith('index-') && f.endsWith('.css')) {
+                fs.copyFileSync(
+                  path.resolve(distBundleDir, f),
+                  path.resolve(publicBundleDir, 'trackfam.css')
+                );
+              }
+            }
+          }
         },
       },
     ],
