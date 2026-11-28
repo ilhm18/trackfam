@@ -33,7 +33,10 @@ import {
   Link2,
   MessageCircle,
   ExternalLink,
+  LogIn,
+  LogOut,
 } from 'lucide-react';
+import {useAuth} from './context/AuthContext.tsx';
 import type {
   CircleRoomState,
   ConsentStatus,
@@ -62,8 +65,15 @@ import {
   localUpdateBattery,
   localUpdateConsent,
   localUpdateGeofence,
+  saveLocalCircle,
   seedInviterFromUrlIfPresent,
 } from './services/localCircleFallback.ts';
+import {
+  fetchCircleFromSupabase,
+  removeMemberFromSupabase,
+  subscribeToSupabaseCircle,
+  syncCircleToSupabase,
+} from './services/supabaseCircleService.ts';
 
 const GOOGLE_MAPS_API_KEY =
   (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
@@ -204,7 +214,23 @@ function playNotificationTone(type: GpsAlertNotification['type']) {
 
 export default function App() {
   // Mandatory GMP Demo Key Quota State
+  const {user, signInWithGoogle, signOutUser, getAuthHeaders} = useAuth();
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+
+  const authFetch = useCallback(
+    async (url: string, init?: RequestInit) => {
+      const authHeaders = await getAuthHeaders();
+      const mergedHeaders: Record<string, string> = {
+        ...authHeaders,
+        ...((init?.headers as Record<string, string>) || {}),
+      };
+      return fetch(url, {
+        ...init,
+        headers: mergedHeaders,
+      });
+    },
+    [getAuthHeaders]
+  );
 
   useEffect(() => {
     const handleQuotaExceeded = () => setGmpQuotaExceeded(true);
@@ -255,6 +281,17 @@ export default function App() {
     () => localStorage.getItem('lacakkita_member_role') || 'Pemilik Lingkaran'
   );
   const [myShareDuration, setMyShareDuration] = useState<ShareDuration>('24h');
+
+  // Sync Google account display name when user signs in
+  useEffect(() => {
+    if (!user) return;
+    const googleName =
+      user.displayName || user.email?.split('@')[0] || 'Anggota Keluarga';
+    if (!myProfileName || myProfileName === 'Perangkat Utama') {
+      setMyProfileName(googleName);
+      localStorage.setItem('lacakkita_member_name', googleName);
+    }
+  }, [user, myProfileName]);
 
   // Server-Synchronized Circle State
   const [circleState, setCircleState] = useState<CircleRoomState | null>(null);
@@ -466,23 +503,51 @@ export default function App() {
     }
   }, []);
 
-  // Connect to Real-Time WebSocket Server (with automatic Static / GitHub Pages Fallback)
+  const circleStateRef = useRef<CircleRoomState | null>(null);
+  useEffect(() => {
+    circleStateRef.current = circleState;
+  }, [circleState]);
+
+  // Connect to Real-Time Supabase + WebSocket Server + PostgreSQL Multi-User Sync (with automatic Static Fallback)
   useEffect(() => {
     localStorage.setItem('lacakkita_circle_code', circleCode);
     const urlParams = new URLSearchParams(window.location.search);
 
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
     let isUnmounted = false;
     let isStaticFallbackMode = false;
 
-    const enableStaticFallback = () => {
+    const enableStaticFallback = async () => {
       if (isUnmounted) return;
       isStaticFallbackMode = true;
       setWsConnected(true);
       const localData = seedInviterFromUrlIfPresent(circleCode, urlParams);
-      setCircleState(localData);
+      const supaData = await fetchCircleFromSupabase(circleCode);
+      if (!isUnmounted && supaData) {
+        saveLocalCircle(supaData, true);
+        setCircleState(supaData);
+        return;
+      }
+      if (!isUnmounted) {
+        setCircleState(localData);
+      }
     };
+
+    // Subscribe to Supabase Realtime Channel (Broadcast + Presence + Postgres Changes)
+    const unsubscribeSupabase = subscribeToSupabaseCircle(
+      circleCode,
+      () => ({
+        circle: circleStateRef.current,
+        currentMemberId,
+      }),
+      (updatedFromSupabase) => {
+        if (isUnmounted) return;
+        saveLocalCircle(updatedFromSupabase, true);
+        setCircleState(updatedFromSupabase);
+      }
+    );
 
     // Listen to BroadcastChannel for cross-tab real-time sync on GitHub Pages
     let bc: BroadcastChannel | null = null;
@@ -499,27 +564,43 @@ export default function App() {
       };
     }
 
-    // Fetch via HTTP on mount/code change; if 404/network error (e.g. GitHub Pages), switch to static mode
-    fetch(`/api/circles/${encodeURIComponent(circleCode)}`)
-      .then((r) => {
-        if (!r.ok) throw new Error('Static hosting mode');
-        return r.json();
-      })
-      .then((data: CircleRoomState) => {
-        if (!isUnmounted && data?.circleCode) {
-          setCircleState(data);
-        } else {
-          enableStaticFallback();
-        }
-      })
-      .catch(() => {
-        enableStaticFallback();
-      });
+    const fetchCircleFromDb = async () => {
+      if (isUnmounted) return;
+      const supaCircle = await fetchCircleFromSupabase(circleCode);
+      if (!isUnmounted && supaCircle) {
+        saveLocalCircle(supaCircle, true);
+        setCircleState(supaCircle);
+        if (isStaticFallbackMode) return;
+      }
+      if (isStaticFallbackMode) return;
+      authFetch(`/api/circles/${encodeURIComponent(circleCode)}`)
+        .then((r) => {
+          if (!r.ok) throw new Error('Static hosting mode');
+          return r.json();
+        })
+        .then((data: CircleRoomState) => {
+          if (!isUnmounted && data?.circleCode) {
+            setCircleState(data);
+          } else {
+            void enableStaticFallback();
+          }
+        })
+        .catch(() => {
+          void enableStaticFallback();
+        });
+    };
+
+    void fetchCircleFromDb();
+
+    // Poll circle state every 4 seconds so multi-device users always see each other
+    pollTimer = setInterval(() => {
+      void fetchCircleFromDb();
+    }, 4000);
 
     const connect = () => {
       if (isUnmounted || isStaticFallbackMode) return;
       if (window.location.hostname.endsWith('.github.io')) {
-        enableStaticFallback();
+        void enableStaticFallback();
         return;
       }
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -566,7 +647,7 @@ export default function App() {
           reconnectTimer = setTimeout(connect, 4000);
         };
       } catch {
-        enableStaticFallback();
+        void enableStaticFallback();
       }
     };
 
@@ -574,7 +655,9 @@ export default function App() {
 
     return () => {
       isUnmounted = true;
+      unsubscribeSupabase();
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pollTimer) clearInterval(pollTimer);
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.close();
       }
@@ -582,7 +665,7 @@ export default function App() {
         bc.close();
       }
     };
-  }, [circleCode, currentMemberId, handleIncomingAlerts]);
+  }, [circleCode, currentMemberId, handleIncomingAlerts, authFetch]);
 
   const currentMember = useMemo(() => {
     if (!circleState || !currentMemberId) return null;
@@ -591,9 +674,16 @@ export default function App() {
 
   // Register or sync current device member profile in the active Circle
   const handleRegisterOrActivateMyDevice = useCallback(async () => {
+    const preferredMemberId = user
+      ? `mem-uid-${user.uid.slice(0, 12)}`
+      : currentMemberId || undefined;
     const payload = {
-      id: currentMemberId || undefined,
-      name: myProfileName.trim() || 'Perangkat Utama',
+      id: preferredMemberId,
+      name:
+        myProfileName.trim() ||
+        user?.displayName ||
+        user?.email?.split('@')[0] ||
+        'Perangkat Utama',
       roleLabel: myRoleLabel.trim() || 'Pemilik Lingkaran',
       avatarColor: '#0284c7',
       consentStatus: 'granted' as const,
@@ -603,7 +693,7 @@ export default function App() {
     };
 
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/circles/${encodeURIComponent(circleCode)}/members`,
         {
           method: 'POST',
@@ -619,6 +709,7 @@ export default function App() {
         localStorage.setItem('lacakkita_member_name', data.member.name);
         localStorage.setItem('lacakkita_member_role', data.member.roleLabel);
         setCircleState(data.circle);
+        void syncCircleToSupabase(data.circle, data.member.id);
         return data.member.id as string;
       }
     } catch {
@@ -628,12 +719,21 @@ export default function App() {
       localStorage.setItem('lacakkita_member_name', localRes.member.name);
       localStorage.setItem('lacakkita_member_role', localRes.member.roleLabel);
       setCircleState(localRes.circle);
+      void syncCircleToSupabase(localRes.circle, localRes.member.id);
       return localRes.member.id;
     }
     return currentMemberId;
-  }, [circleCode, currentMemberId, myProfileName, myRoleLabel, myShareDuration]);
+  }, [
+    circleCode,
+    currentMemberId,
+    myProfileName,
+    myRoleLabel,
+    myShareDuration,
+    user,
+    authFetch,
+  ]);
 
-  // Push GPS coordinates & battery telemetry to server (or local fallback on GitHub Pages)
+  // Push GPS coordinates & battery telemetry to Supabase + server (or local fallback on GitHub Pages)
   const pushLocationToServer = useCallback(
     async (
       targetMemberId: string,
@@ -674,38 +774,40 @@ export default function App() {
             ...payloadCoords,
           })
         );
-      } else {
-        try {
-          const res = await fetch(
-            `/api/circles/${encodeURIComponent(circleCode)}/members/${encodeURIComponent(targetMemberId)}/location`,
-            {
-              method: 'POST',
-              headers: {'Content-Type': 'application/json'},
-              body: JSON.stringify(payloadCoords),
-            }
-          );
-          if (!res.ok) throw new Error('Static mode');
-          const data = await res.json();
-          if (data.circle) {
-            setCircleState(data.circle);
-            if (data.triggeredAlerts?.length) {
-              handleIncomingAlerts(data.triggeredAlerts);
-            }
+      }
+
+      try {
+        const res = await authFetch(
+          `/api/circles/${encodeURIComponent(circleCode)}/members/${encodeURIComponent(targetMemberId)}/location`,
+          {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(payloadCoords),
           }
-        } catch {
-          const localRes = localPushMemberLocation(
-            circleCode,
-            targetMemberId,
-            payloadCoords
-          );
-          setCircleState(localRes.circle);
-          if (localRes.triggeredAlerts.length) {
-            handleIncomingAlerts(localRes.triggeredAlerts);
+        );
+        if (!res.ok) throw new Error('Static mode');
+        const data = await res.json();
+        if (data.circle) {
+          setCircleState(data.circle);
+          void syncCircleToSupabase(data.circle, targetMemberId);
+          if (data.triggeredAlerts?.length) {
+            handleIncomingAlerts(data.triggeredAlerts);
           }
+        }
+      } catch {
+        const localRes = localPushMemberLocation(
+          circleCode,
+          targetMemberId,
+          payloadCoords
+        );
+        setCircleState(localRes.circle);
+        void syncCircleToSupabase(localRes.circle, targetMemberId);
+        if (localRes.triggeredAlerts.length) {
+          handleIncomingAlerts(localRes.triggeredAlerts);
         }
       }
     },
-    [circleCode, currentMemberId, handleIncomingAlerts]
+    [circleCode, currentMemberId, handleIncomingAlerts, authFetch]
   );
 
   // Direct battery telemetry update handler
@@ -716,7 +818,7 @@ export default function App() {
         setMyIsCharging(isCharging);
       }
       try {
-        const res = await fetch(
+        const res = await authFetch(
           `/api/circles/${encodeURIComponent(circleCode)}/members/${encodeURIComponent(memberId)}/battery`,
           {
             method: 'PATCH',
@@ -728,6 +830,7 @@ export default function App() {
         const data = await res.json();
         if (data.circle) {
           setCircleState(data.circle);
+          void syncCircleToSupabase(data.circle, memberId);
           if (data.triggeredAlerts?.length) {
             handleIncomingAlerts(data.triggeredAlerts);
           }
@@ -740,12 +843,13 @@ export default function App() {
           isCharging
         );
         setCircleState(localRes.circle);
+        void syncCircleToSupabase(localRes.circle, memberId);
         if (localRes.triggeredAlerts.length) {
           handleIncomingAlerts(localRes.triggeredAlerts);
         }
       }
     },
-    [circleCode, currentMemberId, handleIncomingAlerts]
+    [circleCode, currentMemberId, handleIncomingAlerts, authFetch]
   );
 
   // Start / Stop Live Hardware GPS Watch (`navigator.geolocation.watchPosition`)
@@ -929,8 +1033,14 @@ export default function App() {
       existingSavedName &&
       existingSavedName.toLowerCase() === finalName.toLowerCase();
 
+    const preferredId = user
+      ? `mem-uid-${user.uid.slice(0, 12)}`
+      : shouldReuseId
+        ? currentMemberId
+        : undefined;
+
     const payload = {
-      id: shouldReuseId ? currentMemberId : undefined,
+      id: preferredId,
       name: finalName,
       roleLabel: joinRole.trim() || 'Anggota Keluarga',
       consentStatus: 'granted' as const,
@@ -944,7 +1054,7 @@ export default function App() {
       let updatedCircle: CircleRoomState | null = null;
 
       try {
-        const res = await fetch(
+        const res = await authFetch(
           `/api/circles/${encodeURIComponent(circleCode)}/members`,
           {
             method: 'POST',
@@ -1030,7 +1140,7 @@ export default function App() {
     }
 
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/circles/${encodeURIComponent(circleCode)}/members/${encodeURIComponent(memberId)}/consent`,
         {
           method: 'PATCH',
@@ -1040,26 +1150,39 @@ export default function App() {
       );
       if (!res.ok) throw new Error('Static mode');
       const data = await res.json();
-      if (data.circle) setCircleState(data.circle);
+      if (data.circle) {
+        setCircleState(data.circle);
+        void syncCircleToSupabase(data.circle, memberId);
+      }
     } catch {
-      setCircleState(
-        localUpdateConsent(circleCode, memberId, consentStatus, shareDuration)
+      const updated = localUpdateConsent(
+        circleCode,
+        memberId,
+        consentStatus,
+        shareDuration
       );
+      setCircleState(updated);
+      void syncCircleToSupabase(updated, memberId);
     }
   };
 
   // Delete member
   const handleDeleteMember = async (memberId: string) => {
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/circles/${encodeURIComponent(circleCode)}/members/${encodeURIComponent(memberId)}`,
         {method: 'DELETE'}
       );
       if (!res.ok) throw new Error('Static mode');
       const data = await res.json();
-      if (data.circle) setCircleState(data.circle);
+      if (data.circle) {
+        setCircleState(data.circle);
+        void removeMemberFromSupabase(circleCode, memberId, data.circle);
+      }
     } catch {
-      setCircleState(localDeleteMember(circleCode, memberId));
+      const updated = localDeleteMember(circleCode, memberId);
+      setCircleState(updated);
+      void removeMemberFromSupabase(circleCode, memberId, updated);
     }
     if (selectedMemberId === memberId) setSelectedMemberId(null);
   };
@@ -1081,7 +1204,7 @@ export default function App() {
 
     let createdReqId: string | undefined;
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/circles/${encodeURIComponent(circleCode)}/consent-requests`,
         {
           method: 'POST',
@@ -1135,7 +1258,7 @@ export default function App() {
     };
 
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/circles/${encodeURIComponent(circleCode)}/consent-requests/${encodeURIComponent(requestId)}/respond`,
         {
           method: 'POST',
@@ -1194,7 +1317,7 @@ export default function App() {
     };
 
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/circles/${encodeURIComponent(circleCode)}/geofences`,
         {
           method: 'POST',
@@ -1225,7 +1348,7 @@ export default function App() {
   const handleGeofenceGeometryChange = useCallback(
     async (geofenceId: string, center: GeoPoint, radiusMeters: number) => {
       try {
-        const res = await fetch(
+        const res = await authFetch(
           `/api/circles/${encodeURIComponent(circleCode)}/geofences/${encodeURIComponent(geofenceId)}`,
           {
             method: 'PATCH',
@@ -1242,13 +1365,13 @@ export default function App() {
         );
       }
     },
-    [circleCode]
+    [circleCode, authFetch]
   );
 
   // Delete Geofence
   const handleDeleteGeofence = async (geofenceId: string) => {
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/circles/${encodeURIComponent(circleCode)}/geofences/${encodeURIComponent(geofenceId)}`,
         {method: 'DELETE'}
       );
@@ -1290,7 +1413,7 @@ export default function App() {
   // Send Emergency SOS / Check-In Alert
   const handleSendSosCheckIn = async (memberId: string) => {
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/circles/${encodeURIComponent(circleCode)}/members/${encodeURIComponent(memberId)}/sos`,
         {
           method: 'POST',
@@ -1629,6 +1752,33 @@ export default function App() {
 
         {/* Simple Right Controls */}
         <div className="flex items-center gap-1.5">
+          {user ? (
+            <div className="flex items-center gap-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-2.5 py-1 rounded-md">
+              <span className="text-slate-700 dark:text-slate-200 font-medium truncate max-w-[120px]">
+                {user.displayName || user.email?.split('@')[0]}
+              </span>
+              <button
+                type="button"
+                onClick={() => void signOutUser()}
+                className="text-slate-400 hover:text-rose-500 transition-colors"
+                title="Keluar akun Google"
+                aria-label="Keluar akun"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void signInWithGoogle()}
+              className="px-2.5 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md text-slate-700 dark:text-slate-200 font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              title="Masuk dengan Akun Google untuk sinkronisasi akun lintas perangkat"
+            >
+              <LogIn className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+              <span>Masuk Google</span>
+            </button>
+          )}
+
           {browserNotifPermission !== 'granted' && (
             <button
               type="button"

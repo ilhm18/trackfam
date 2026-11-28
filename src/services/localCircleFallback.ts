@@ -192,7 +192,10 @@ export function getLocalCircle(code: string): CircleRoomState {
   return initial;
 }
 
-export function saveLocalCircle(circle: CircleRoomState): void {
+export function saveLocalCircle(
+  circle: CircleRoomState,
+  skipSupabaseSync = false
+): void {
   const normalized = circle.circleCode.trim().toUpperCase();
   try {
     localStorage.setItem(
@@ -203,6 +206,14 @@ export function saveLocalCircle(circle: CircleRoomState): void {
       const bc = new BroadcastChannel('trackfam_sync_channel');
       bc.postMessage({type: 'circle:updated', circle});
       bc.close();
+    }
+    if (!skipSupabaseSync) {
+      const activeMemberId = localStorage.getItem('lacakkita_member_id');
+      import('./supabaseCircleService.ts')
+        .then(({syncCircleToSupabase}) => {
+          void syncCircleToSupabase(circle, activeMemberId);
+        })
+        .catch(() => {});
     }
   } catch {
     // ignore quota errors

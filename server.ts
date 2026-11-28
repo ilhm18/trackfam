@@ -15,6 +15,17 @@ import type {
   ShareDuration,
   TrackedMember,
 } from './src/types.ts';
+import {
+  requireAuth,
+  optionalAuth,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
+import {getOrCreateUser} from './src/db/users.ts';
+import {
+  loadCircleFromDb,
+  saveCircleToDb,
+  deleteCircleMemberFromDb,
+} from './src/db/circles.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,7 +68,7 @@ function durationToExpiry(duration: ShareDuration, now: number): number | null {
   }
 }
 
-// Persistent server state dictionary keyed by circleCode
+// Local cache fallback keyed by circleCode
 let circlesStore: Record<string, CircleRoomState> = {};
 
 function loadStore() {
@@ -86,8 +97,50 @@ function saveStore() {
   }
 }
 
-function getOrCreateCircle(circleCode: string, circleName?: string): CircleRoomState {
+function mergeCircleStates(
+  base: CircleRoomState,
+  incoming: CircleRoomState
+): CircleRoomState {
+  const memberMap = new Map<string, TrackedMember>();
+  for (const m of base.members) {
+    memberMap.set(m.id, m);
+  }
+  for (const m of incoming.members) {
+    const prev = memberMap.get(m.id);
+    if (!prev || (m.lastSeenAt || 0) >= (prev.lastSeenAt || 0)) {
+      memberMap.set(m.id, m);
+    }
+  }
+  return {
+    ...incoming,
+    members: Array.from(memberMap.values()),
+  };
+}
+
+async function getOrCreateCircleAsync(
+  circleCode: string,
+  circleName?: string,
+  userUid?: string | null
+): Promise<CircleRoomState> {
   const normalized = circleCode.trim().toUpperCase();
+  try {
+    const dbCircle = await loadCircleFromDb(normalized);
+    if (dbCircle) {
+      if (circlesStore[normalized]) {
+        circlesStore[normalized] = mergeCircleStates(
+          circlesStore[normalized],
+          dbCircle
+        );
+      } else {
+        circlesStore[normalized] = dbCircle;
+      }
+      saveStore();
+      return circlesStore[normalized];
+    }
+  } catch (err) {
+    console.error('Fallback to local cache during loadCircleFromDb:', err);
+  }
+
   if (!circlesStore[normalized]) {
     circlesStore[normalized] = {
       circleCode: normalized,
@@ -98,9 +151,27 @@ function getOrCreateCircle(circleCode: string, circleName?: string): CircleRoomS
       notifications: [],
       consentRequests: [],
     };
-    saveStore();
+  }
+  saveStore();
+  try {
+    await saveCircleToDb(circlesStore[normalized], userUid);
+  } catch (err) {
+    console.error('Failed initial saveCircleToDb:', err);
   }
   return circlesStore[normalized];
+}
+
+async function persistCircleAsync(
+  circle: CircleRoomState,
+  userUid?: string | null
+) {
+  circlesStore[circle.circleCode] = circle;
+  saveStore();
+  try {
+    await saveCircleToDb(circle, userUid);
+  } catch (err) {
+    console.error('Failed saveCircleToDb:', err);
+  }
 }
 
 function pushNotification(
@@ -150,272 +221,107 @@ async function startServer() {
     }
   }
 
-  // REST endpoint to fetch or initialize a circle
-  app.get('/api/circles/:code', (req, res) => {
-    const code = (req.params.code || 'LK-2026').toUpperCase();
-    const circle = getOrCreateCircle(code);
-    res.json(circle);
+  // Authenticated user synchronization route (Firebase Auth -> PostgreSQL users table)
+  app.post('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const firebaseUser = req.user!;
+      const dbUser = await getOrCreateUser(
+        firebaseUser.uid,
+        firebaseUser.email || `${firebaseUser.uid}@trackfam.local`,
+        firebaseUser.name || null
+      );
+      res.json({user: dbUser});
+    } catch (error: unknown) {
+      const msg =
+        error instanceof Error ? error.message : 'Failed to synchronize user';
+      console.error('Failed in /api/auth/me:', error);
+      res.status(500).json({error: msg});
+    }
   });
+
+  app.get('/api/config/public', (_req, res) => {
+    res.json({
+      supabaseUrl:
+        process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '',
+      supabaseAnonKey:
+        process.env.VITE_SUPABASE_ANON_KEY ||
+        process.env.SUPABASE_ANON_KEY ||
+        '',
+    });
+  });
+
+  // REST endpoint to fetch or initialize a circle from PostgreSQL
+  app.get(
+    '/api/circles/:code',
+    optionalAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const code = (req.params.code || 'LK-2026').toUpperCase();
+        if (req.user) {
+          await getOrCreateUser(
+            req.user.uid,
+            req.user.email || `${req.user.uid}@trackfam.local`,
+            req.user.name || null
+          ).catch(() => null);
+        }
+        const circle = await getOrCreateCircleAsync(
+          code,
+          undefined,
+          req.user?.uid
+        );
+        res.json(circle);
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to load circle';
+        res.status(500).json({error: msg});
+      }
+    }
+  );
 
   // REST endpoint to register or update a member in a circle
-  app.post('/api/circles/:code/members', (req, res) => {
-    const code = (req.params.code || 'LK-2026').toUpperCase();
-    const circle = getOrCreateCircle(code, req.body.circleName);
-    const {
-      id,
-      name,
-      roleLabel,
-      avatarColor,
-      consentStatus,
-      shareDuration,
-      consentNote,
-      requestId,
-    } = req.body;
-
-    if (!name || typeof name !== 'string') {
-      res.status(400).json({error: 'Nama anggota wajib diisi.'});
-      return;
-    }
-
-    const now = Date.now();
-    const memberId =
-      id || `mem-${now}-${Math.random().toString(36).slice(2, 7)}`;
-    let member = circle.members.find((m) => m.id === memberId);
-    const duration: ShareDuration = shareDuration || '24h';
-    const status: ConsentStatus = consentStatus || 'granted';
-
-    const palette = [
-      '#0284c7',
-      '#10b981',
-      '#f59e0b',
-      '#ec4899',
-      '#8b5cf6',
-      '#06b6d4',
-      '#f97316',
-    ];
-    const autoColor =
-      avatarColor ||
-      palette[circle.members.length % palette.length] ||
-      '#0284c7';
-
-    // If joining via a personal consent request link or matching target name, mark request approved
-    const matchingReq = circle.consentRequests.find(
-      (r) =>
-        r.status === 'pending' &&
-        ((typeof requestId === 'string' && r.id === requestId) ||
-          r.targetName.toLowerCase() === name.trim().toLowerCase())
-    );
-    if (matchingReq && status === 'granted') {
-      matchingReq.status = 'approved';
-      matchingReq.respondedAt = now;
-    }
-
-    if (!member) {
-      member = {
-        id: memberId,
-        circleCode: code,
-        name: name.trim(),
-        roleLabel: roleLabel || 'Anggota Keluarga',
-        avatarColor: autoColor,
-        consentStatus: status,
-        shareDuration: duration,
-        consentGrantedAt: status === 'granted' ? now : null,
-        consentExpiresAt:
-          status === 'granted' ? durationToExpiry(duration, now) : null,
-        consentNote:
-          consentNote || 'Izin berbagi lokasi real-time diberikan secara sadar.',
-        isOnline: true,
-        lastSeenAt: now,
-        currentLocation: null,
-        locationHistory: [],
-        insideGeofenceIds: [],
-      };
-      circle.members.push(member);
-
-      if (status === 'granted') {
-        pushNotification(circle, {
-          circleCode: code,
-          memberId: member.id,
-          memberName: member.name,
-          type: 'consent_granted',
-          title: 'Anggota Keluarga Bergabung & Mengaktifkan GPS',
-          message: `${member.name} (${member.roleLabel}) bergabung melalui tautan undangan dan mengaktifkan izin lokasi (${duration === 'always' ? 'Selalu Aktif' : duration}).`,
-          lat: null,
-          lng: null,
-        });
-      }
-    } else {
-      member.name = name.trim();
-      if (roleLabel) member.roleLabel = roleLabel;
-      if (avatarColor) member.avatarColor = avatarColor;
-      member.consentStatus = status;
-      member.shareDuration = duration;
-      if (status === 'granted') {
-        member.consentGrantedAt = member.consentGrantedAt || now;
-        member.consentExpiresAt = durationToExpiry(duration, now);
-      }
-      member.isOnline = true;
-      member.lastSeenAt = now;
-    }
-
-    saveStore();
-    broadcastToCircle(code, {type: 'circle:updated', circle});
-    res.json({member, circle});
-  });
-
-  // REST endpoint to update member consent status (grant / pause / revoke)
-  app.patch('/api/circles/:code/members/:memberId/consent', (req, res) => {
-    const code = (req.params.code || 'LK-2026').toUpperCase();
-    const {memberId} = req.params;
-    const {consentStatus, shareDuration, consentNote} = req.body as {
-      consentStatus: ConsentStatus;
-      shareDuration?: ShareDuration;
-      consentNote?: string;
-    };
-
-    const circle = getOrCreateCircle(code);
-    const member = circle.members.find((m) => m.id === memberId);
-    if (!member) {
-      res.status(404).json({error: 'Anggota tidak ditemukan.'});
-      return;
-    }
-
-    const now = Date.now();
-    member.consentStatus = consentStatus;
-    if (shareDuration) {
-      member.shareDuration = shareDuration;
-    }
-    if (consentNote !== undefined) {
-      member.consentNote = consentNote;
-    }
-
-    if (consentStatus === 'granted') {
-      member.consentGrantedAt = now;
-      member.consentExpiresAt = durationToExpiry(member.shareDuration, now);
-      pushNotification(circle, {
-        circleCode: code,
-        memberId: member.id,
-        memberName: member.name,
-        type: 'consent_granted',
-        title: 'Izin Berbagi Lokasi Disetujui',
-        message: `${member.name} mengaktifkan izin pelacakan GPS (${member.shareDuration === 'always' ? 'Tanpa Batas Waktu' : member.shareDuration}).`,
-        lat: member.currentLocation?.lat ?? null,
-        lng: member.currentLocation?.lng ?? null,
-      });
-    } else if (consentStatus === 'revoked' || consentStatus === 'paused') {
-      member.consentExpiresAt = null;
-      if (consentStatus === 'revoked') {
-        member.currentLocation = null;
-      }
-      pushNotification(circle, {
-        circleCode: code,
-        memberId: member.id,
-        memberName: member.name,
-        type: 'consent_revoked',
-        title:
-          consentStatus === 'revoked'
-            ? 'Izin Lokasi Dicabut'
-            : 'Berbagi Lokasi Dijeda',
-        message:
-          consentStatus === 'revoked'
-            ? `${member.name} mencabut izin berbagi lokasi. Koordinat langsung dihentikan.`
-            : `${member.name} menjeda sementara pemantauan lokasi GPS.`,
-        lat: null,
-        lng: null,
-      });
-    }
-
-    saveStore();
-    broadcastToCircle(code, {type: 'circle:updated', circle});
-    res.json({member, circle});
-  });
-
-  // REST endpoint to delete a member from a circle
-  app.delete('/api/circles/:code/members/:memberId', (req, res) => {
-    const code = (req.params.code || 'LK-2026').toUpperCase();
-    const {memberId} = req.params;
-    const circle = getOrCreateCircle(code);
-    circle.members = circle.members.filter((m) => m.id !== memberId);
-    saveStore();
-    broadcastToCircle(code, {type: 'circle:updated', circle});
-    res.json({circle});
-  });
-
-  // REST endpoint to create a consent request / invitation
-  app.post('/api/circles/:code/consent-requests', (req, res) => {
-    const code = (req.params.code || 'LK-2026').toUpperCase();
-    const circle = getOrCreateCircle(code);
-    const {requesterId, requesterName, targetName, purpose, requestedDuration} =
-      req.body;
-
-    if (!targetName) {
-      res.status(400).json({error: 'Nama kontak tujuan wajib diisi.'});
-      return;
-    }
-
-    const inviteCode = `${code}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
-    const item: ConsentRequestItem = {
-      id: `req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      circleCode: code,
-      requesterId: requesterId || 'system',
-      requesterName: requesterName || 'Pengguna',
-      targetName: targetName.trim(),
-      purpose:
-        purpose?.trim() || 'Pemantauan keamanan perjalanan & notifikasi zona aman',
-      requestedDuration: requestedDuration || '24h',
-      status: 'pending',
-      inviteCode,
-      createdAt: Date.now(),
-      respondedAt: null,
-    };
-
-    circle.consentRequests.unshift(item);
-    pushNotification(circle, {
-      circleCode: code,
-      memberId: requesterId || 'system',
-      memberName: requesterName || 'Pengguna',
-      type: 'consent_requested',
-      title: 'Permintaan Izin Lokasi Dikirim',
-      message: `${requesterName} meminta izin memantau lokasi ${item.targetName} (Kode Izin: ${inviteCode}).`,
-      lat: null,
-      lng: null,
-    });
-
-    saveStore();
-    broadcastToCircle(code, {type: 'circle:updated', circle});
-    res.json({consentRequest: item, circle});
-  });
-
-  // REST endpoint to respond to a consent request (Approve & create/link member, or Decline)
   app.post(
-    '/api/circles/:code/consent-requests/:requestId/respond',
-    (req, res) => {
-      const code = (req.params.code || 'LK-2026').toUpperCase();
-      const {requestId} = req.params;
-      const {decision, roleLabel, initialLat, initialLng, accuracyMeters} =
-        req.body as {
-          decision: 'approved' | 'declined';
-          roleLabel?: string;
-          initialLat?: number;
-          initialLng?: number;
-          accuracyMeters?: number;
-        };
+    '/api/circles/:code/members',
+    optionalAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const code = (req.params.code || 'LK-2026').toUpperCase();
+        if (req.user) {
+          await getOrCreateUser(
+            req.user.uid,
+            req.user.email || `${req.user.uid}@trackfam.local`,
+            req.user.name || null
+          ).catch(() => null);
+        }
+        const circle = await getOrCreateCircleAsync(
+          code,
+          req.body.circleName,
+          req.user?.uid
+        );
+        const {
+          id,
+          name,
+          roleLabel,
+          avatarColor,
+          consentStatus,
+          shareDuration,
+          consentNote,
+          requestId,
+        } = req.body;
 
-      const circle = getOrCreateCircle(code);
-      const reqItem = circle.consentRequests.find((r) => r.id === requestId);
-      if (!reqItem) {
-        res.status(404).json({error: 'Permintaan izin tidak ditemukan.'});
-        return;
-      }
+        if (!name || typeof name !== 'string') {
+          res.status(400).json({error: 'Nama anggota wajib diisi.'});
+          return;
+        }
 
-      const now = Date.now();
-      reqItem.status = decision;
-      reqItem.respondedAt = now;
+        const now = Date.now();
+        const memberId =
+          id || `mem-${now}-${Math.random().toString(36).slice(2, 7)}`;
+        let member = circle.members.find((m) => m.id === memberId);
+        const duration: ShareDuration = shareDuration || '24h';
+        const status: ConsentStatus = consentStatus || 'granted';
 
-      let createdMember: TrackedMember | null = null;
-
-      if (decision === 'approved') {
         const palette = [
+          '#0284c7',
           '#10b981',
           '#f59e0b',
           '#ec4899',
@@ -423,211 +329,555 @@ async function startServer() {
           '#06b6d4',
           '#f97316',
         ];
-        const color =
-          palette[circle.members.length % palette.length] || '#10b981';
+        const autoColor =
+          avatarColor ||
+          palette[circle.members.length % palette.length] ||
+          '#0284c7';
 
-        const hasCoords =
-          typeof initialLat === 'number' && typeof initialLng === 'number';
-
-        const initialSnap: LocationSnapshot | null = hasCoords
-          ? {
-              lat: initialLat!,
-              lng: initialLng!,
-              accuracyMeters: accuracyMeters || 12,
-              speedKmh: 0,
-              heading: 0,
-              altitudeMeters: null,
-              batteryLevel: 94,
-              isCharging: false,
-              timestamp: now,
-              source: 'gps',
-            }
-          : null;
-
-        createdMember = {
-          id: `mem-${now}-${Math.random().toString(36).slice(2, 7)}`,
-          circleCode: code,
-          name: reqItem.targetName,
-          roleLabel: roleLabel || 'Kontak Terverifikasi',
-          avatarColor: color,
-          consentStatus: 'granted',
-          shareDuration: reqItem.requestedDuration,
-          consentGrantedAt: now,
-          consentExpiresAt: durationToExpiry(reqItem.requestedDuration, now),
-          consentNote: `Disetujui melalui Kode Izin ${reqItem.inviteCode}: "${reqItem.purpose}"`,
-          isOnline: true,
-          lastSeenAt: now,
-          currentLocation: initialSnap,
-          locationHistory: initialSnap ? [initialSnap] : [],
-          insideGeofenceIds: [],
-        };
-
-        // Check initial geofences if coordinates exist
-        if (initialSnap) {
-          for (const gf of circle.geofences) {
-            const dist = computeDistanceMeters(
-              initialSnap.lat,
-              initialSnap.lng,
-              gf.center.lat,
-              gf.center.lng
-            );
-            if (dist <= gf.radiusMeters) {
-              createdMember.insideGeofenceIds.push(gf.id);
-            }
-          }
+        const matchingReq = circle.consentRequests.find(
+          (r) =>
+            r.status === 'pending' &&
+            ((typeof requestId === 'string' && r.id === requestId) ||
+              r.targetName.toLowerCase() === name.trim().toLowerCase())
+        );
+        if (matchingReq && status === 'granted') {
+          matchingReq.status = 'approved';
+          matchingReq.respondedAt = now;
         }
 
-        circle.members.push(createdMember);
-        reqItem.targetMemberId = createdMember.id;
+        if (!member) {
+          member = {
+            id: memberId,
+            circleCode: code,
+            name: name.trim(),
+            roleLabel: roleLabel || 'Anggota Keluarga',
+            avatarColor: autoColor,
+            consentStatus: status,
+            shareDuration: duration,
+            consentGrantedAt: status === 'granted' ? now : null,
+            consentExpiresAt:
+              status === 'granted' ? durationToExpiry(duration, now) : null,
+            consentNote:
+              consentNote ||
+              'Izin berbagi lokasi real-time diberikan secara sadar.',
+            isOnline: true,
+            lastSeenAt: now,
+            currentLocation: null,
+            locationHistory: [],
+            insideGeofenceIds: [],
+          };
+          circle.members.push(member);
 
+          if (status === 'granted') {
+            pushNotification(circle, {
+              circleCode: code,
+              memberId: member.id,
+              memberName: member.name,
+              type: 'consent_granted',
+              title: 'Anggota Keluarga Bergabung & Mengaktifkan GPS',
+              message: `${member.name} (${member.roleLabel}) bergabung melalui tautan undangan dan mengaktifkan izin lokasi (${duration === 'always' ? 'Selalu Aktif' : duration}).`,
+              lat: null,
+              lng: null,
+            });
+          }
+        } else {
+          member.name = name.trim();
+          if (roleLabel) member.roleLabel = roleLabel;
+          if (avatarColor) member.avatarColor = avatarColor;
+          member.consentStatus = status;
+          member.shareDuration = duration;
+          if (status === 'granted') {
+            member.consentGrantedAt = member.consentGrantedAt || now;
+            member.consentExpiresAt = durationToExpiry(duration, now);
+          }
+          member.isOnline = true;
+          member.lastSeenAt = now;
+        }
+
+        await persistCircleAsync(circle, req.user?.uid);
+        broadcastToCircle(code, {type: 'circle:updated', circle});
+        res.json({member, circle});
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to update member';
+        res.status(500).json({error: msg});
+      }
+    }
+  );
+
+  // REST endpoint to update member consent status (grant / pause / revoke)
+  app.patch(
+    '/api/circles/:code/members/:memberId/consent',
+    optionalAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const code = (req.params.code || 'LK-2026').toUpperCase();
+        const {memberId} = req.params;
+        const {consentStatus, shareDuration, consentNote} = req.body as {
+          consentStatus: ConsentStatus;
+          shareDuration?: ShareDuration;
+          consentNote?: string;
+        };
+
+        const circle = await getOrCreateCircleAsync(
+          code,
+          undefined,
+          req.user?.uid
+        );
+        const member = circle.members.find((m) => m.id === memberId);
+        if (!member) {
+          res.status(404).json({error: 'Anggota tidak ditemukan.'});
+          return;
+        }
+
+        const now = Date.now();
+        member.consentStatus = consentStatus;
+        if (shareDuration) {
+          member.shareDuration = shareDuration;
+        }
+        if (consentNote !== undefined) {
+          member.consentNote = consentNote;
+        }
+
+        if (consentStatus === 'granted') {
+          member.consentGrantedAt = now;
+          member.consentExpiresAt = durationToExpiry(member.shareDuration, now);
+          pushNotification(circle, {
+            circleCode: code,
+            memberId: member.id,
+            memberName: member.name,
+            type: 'consent_granted',
+            title: 'Izin Berbagi Lokasi Disetujui',
+            message: `${member.name} mengaktifkan izin pelacakan GPS (${member.shareDuration === 'always' ? 'Tanpa Batas Waktu' : member.shareDuration}).`,
+            lat: member.currentLocation?.lat ?? null,
+            lng: member.currentLocation?.lng ?? null,
+          });
+        } else if (consentStatus === 'revoked' || consentStatus === 'paused') {
+          member.consentExpiresAt = null;
+          if (consentStatus === 'revoked') {
+            member.currentLocation = null;
+          }
+          pushNotification(circle, {
+            circleCode: code,
+            memberId: member.id,
+            memberName: member.name,
+            type: 'consent_revoked',
+            title:
+              consentStatus === 'revoked'
+                ? 'Izin Lokasi Dicabut'
+                : 'Berbagi Lokasi Dijeda',
+            message:
+              consentStatus === 'revoked'
+                ? `${member.name} mencabut izin berbagi lokasi. Koordinat langsung dihentikan.`
+                : `${member.name} menjeda sementara pemantauan lokasi GPS.`,
+            lat: null,
+            lng: null,
+          });
+        }
+
+        await persistCircleAsync(circle, req.user?.uid);
+        broadcastToCircle(code, {type: 'circle:updated', circle});
+        res.json({member, circle});
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to update consent';
+        res.status(500).json({error: msg});
+      }
+    }
+  );
+
+  // REST endpoint to delete a member from a circle
+  app.delete(
+    '/api/circles/:code/members/:memberId',
+    optionalAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const code = (req.params.code || 'LK-2026').toUpperCase();
+        const {memberId} = req.params;
+        const circle = await getOrCreateCircleAsync(
+          code,
+          undefined,
+          req.user?.uid
+        );
+        circle.members = circle.members.filter((m) => m.id !== memberId);
+        await deleteCircleMemberFromDb(memberId).catch(() => null);
+        await persistCircleAsync(circle, req.user?.uid);
+        broadcastToCircle(code, {type: 'circle:updated', circle});
+        res.json({circle});
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to delete member';
+        res.status(500).json({error: msg});
+      }
+    }
+  );
+
+  // REST endpoint to create a consent request / invitation
+  app.post(
+    '/api/circles/:code/consent-requests',
+    optionalAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const code = (req.params.code || 'LK-2026').toUpperCase();
+        const circle = await getOrCreateCircleAsync(
+          code,
+          undefined,
+          req.user?.uid
+        );
+        const {
+          requesterId,
+          requesterName,
+          targetName,
+          purpose,
+          requestedDuration,
+        } = req.body;
+
+        if (!targetName) {
+          res.status(400).json({error: 'Nama kontak tujuan wajib diisi.'});
+          return;
+        }
+
+        const inviteCode = `${code}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+        const item: ConsentRequestItem = {
+          id: `req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          circleCode: code,
+          requesterId: requesterId || 'system',
+          requesterName: requesterName || 'Pengguna',
+          targetName: targetName.trim(),
+          purpose:
+            purpose?.trim() ||
+            'Pemantauan keamanan perjalanan & notifikasi zona aman',
+          requestedDuration: requestedDuration || '24h',
+          status: 'pending',
+          inviteCode,
+          createdAt: Date.now(),
+          respondedAt: null,
+        };
+
+        circle.consentRequests.unshift(item);
         pushNotification(circle, {
           circleCode: code,
-          memberId: createdMember.id,
-          memberName: createdMember.name,
-          type: 'consent_granted',
-          title: 'Kontak Menyetujui Izin Lokasi',
-          message: `${createdMember.name} menyetujui permintaan izin dari ${reqItem.requesterName} (${reqItem.requestedDuration === 'always' ? 'Selalu Aktif' : reqItem.requestedDuration}).`,
-          lat: initialSnap?.lat ?? null,
-          lng: initialSnap?.lng ?? null,
+          memberId: requesterId || 'system',
+          memberName: requesterName || 'Pengguna',
+          type: 'consent_requested',
+          title: 'Permintaan Izin Lokasi Dikirim',
+          message: `${requesterName} meminta izin memantau lokasi ${item.targetName} (Kode Izin: ${inviteCode}).`,
+          lat: null,
+          lng: null,
         });
-      }
 
-      saveStore();
-      broadcastToCircle(code, {type: 'circle:updated', circle});
-      res.json({consentRequest: reqItem, member: createdMember, circle});
+        await persistCircleAsync(circle, req.user?.uid);
+        broadcastToCircle(code, {type: 'circle:updated', circle});
+        res.json({consentRequest: item, circle});
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error
+            ? error.message
+            : 'Failed to create consent request';
+        res.status(500).json({error: msg});
+      }
+    }
+  );
+
+  // REST endpoint to respond to a consent request
+  app.post(
+    '/api/circles/:code/consent-requests/:requestId/respond',
+    optionalAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const code = (req.params.code || 'LK-2026').toUpperCase();
+        const {requestId} = req.params;
+        const {decision, roleLabel, initialLat, initialLng, accuracyMeters} =
+          req.body as {
+            decision: 'approved' | 'declined';
+            roleLabel?: string;
+            initialLat?: number;
+            initialLng?: number;
+            accuracyMeters?: number;
+          };
+
+        const circle = await getOrCreateCircleAsync(
+          code,
+          undefined,
+          req.user?.uid
+        );
+        const reqItem = circle.consentRequests.find((r) => r.id === requestId);
+        if (!reqItem) {
+          res.status(404).json({error: 'Permintaan izin tidak ditemukan.'});
+          return;
+        }
+
+        const now = Date.now();
+        reqItem.status = decision;
+        reqItem.respondedAt = now;
+
+        let createdMember: TrackedMember | null = null;
+
+        if (decision === 'approved') {
+          const palette = [
+            '#10b981',
+            '#f59e0b',
+            '#ec4899',
+            '#8b5cf6',
+            '#06b6d4',
+            '#f97316',
+          ];
+          const color =
+            palette[circle.members.length % palette.length] || '#10b981';
+
+          const hasCoords =
+            typeof initialLat === 'number' && typeof initialLng === 'number';
+
+          const initialSnap: LocationSnapshot | null = hasCoords
+            ? {
+                lat: initialLat!,
+                lng: initialLng!,
+                accuracyMeters: accuracyMeters || 12,
+                speedKmh: 0,
+                heading: 0,
+                altitudeMeters: null,
+                batteryLevel: 94,
+                isCharging: false,
+                timestamp: now,
+                source: 'gps',
+              }
+            : null;
+
+          createdMember = {
+            id: `mem-${now}-${Math.random().toString(36).slice(2, 7)}`,
+            circleCode: code,
+            name: reqItem.targetName,
+            roleLabel: roleLabel || 'Kontak Terverifikasi',
+            avatarColor: color,
+            consentStatus: 'granted',
+            shareDuration: reqItem.requestedDuration,
+            consentGrantedAt: now,
+            consentExpiresAt: durationToExpiry(reqItem.requestedDuration, now),
+            consentNote: `Disetujui melalui Kode Izin ${reqItem.inviteCode}: "${reqItem.purpose}"`,
+            isOnline: true,
+            lastSeenAt: now,
+            currentLocation: initialSnap,
+            locationHistory: initialSnap ? [initialSnap] : [],
+            insideGeofenceIds: [],
+          };
+
+          if (initialSnap) {
+            for (const gf of circle.geofences) {
+              const dist = computeDistanceMeters(
+                initialSnap.lat,
+                initialSnap.lng,
+                gf.center.lat,
+                gf.center.lng
+              );
+              if (dist <= gf.radiusMeters) {
+                createdMember.insideGeofenceIds.push(gf.id);
+              }
+            }
+          }
+
+          circle.members.push(createdMember);
+          reqItem.targetMemberId = createdMember.id;
+
+          pushNotification(circle, {
+            circleCode: code,
+            memberId: createdMember.id,
+            memberName: createdMember.name,
+            type: 'consent_granted',
+            title: 'Kontak Menyetujui Izin Lokasi',
+            message: `${createdMember.name} menyetujui permintaan izin dari ${reqItem.requesterName} (${reqItem.requestedDuration === 'always' ? 'Selalu Aktif' : reqItem.requestedDuration}).`,
+            lat: initialSnap?.lat ?? null,
+            lng: initialSnap?.lng ?? null,
+          });
+        }
+
+        await persistCircleAsync(circle, req.user?.uid);
+        broadcastToCircle(code, {type: 'circle:updated', circle});
+        res.json({consentRequest: reqItem, member: createdMember, circle});
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error
+            ? error.message
+            : 'Failed to respond to consent request';
+        res.status(500).json({error: msg});
+      }
     }
   );
 
   // REST endpoint to create a geofence zone
-  app.post('/api/circles/:code/geofences', (req, res) => {
-    const code = (req.params.code || 'LK-2026').toUpperCase();
-    const circle = getOrCreateCircle(code);
-    const {
-      name,
-      category,
-      center,
-      radiusMeters,
-      notifyOnEnter,
-      notifyOnExit,
-      notifyOnAccuracyDrop,
-      createdByMemberId,
-    } = req.body;
-
-    if (
-      !name ||
-      !center ||
-      typeof center.lat !== 'number' ||
-      typeof center.lng !== 'number'
-    ) {
-      res.status(400).json({error: 'Nama dan koordinat zona wajib diisi.'});
-      return;
-    }
-
-    const zone: GeofenceZone = {
-      id: `gf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      circleCode: code,
-      name: name.trim(),
-      category: category || 'safe',
-      center: {lat: Number(center.lat), lng: Number(center.lng)},
-      radiusMeters: Math.max(50, Math.min(50000, Number(radiusMeters) || 350)),
-      notifyOnEnter: notifyOnEnter !== false,
-      notifyOnExit: notifyOnExit !== false,
-      notifyOnAccuracyDrop: Boolean(notifyOnAccuracyDrop),
-      createdByMemberId: createdByMemberId || 'system',
-      createdAt: Date.now(),
-    };
-
-    // Initialize current inside state for existing members
-    for (const member of circle.members) {
-      if (member.currentLocation && member.consentStatus === 'granted') {
-        const dist = computeDistanceMeters(
-          member.currentLocation.lat,
-          member.currentLocation.lng,
-          zone.center.lat,
-          zone.center.lng
+  app.post(
+    '/api/circles/:code/geofences',
+    optionalAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const code = (req.params.code || 'LK-2026').toUpperCase();
+        const circle = await getOrCreateCircleAsync(
+          code,
+          undefined,
+          req.user?.uid
         );
-        if (dist <= zone.radiusMeters) {
-          if (!member.insideGeofenceIds.includes(zone.id)) {
-            member.insideGeofenceIds.push(zone.id);
+        const {
+          name,
+          category,
+          center,
+          radiusMeters,
+          notifyOnEnter,
+          notifyOnExit,
+          notifyOnAccuracyDrop,
+          createdByMemberId,
+        } = req.body;
+
+        if (
+          !name ||
+          !center ||
+          typeof center.lat !== 'number' ||
+          typeof center.lng !== 'number'
+        ) {
+          res.status(400).json({error: 'Nama dan koordinat zona wajib diisi.'});
+          return;
+        }
+
+        const zone: GeofenceZone = {
+          id: `gf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          circleCode: code,
+          name: name.trim(),
+          category: category || 'safe',
+          center: {lat: Number(center.lat), lng: Number(center.lng)},
+          radiusMeters: Math.max(
+            50,
+            Math.min(50000, Number(radiusMeters) || 350)
+          ),
+          notifyOnEnter: notifyOnEnter !== false,
+          notifyOnExit: notifyOnExit !== false,
+          notifyOnAccuracyDrop: Boolean(notifyOnAccuracyDrop),
+          createdByMemberId: createdByMemberId || 'system',
+          createdAt: Date.now(),
+        };
+
+        for (const member of circle.members) {
+          if (member.currentLocation && member.consentStatus === 'granted') {
+            const dist = computeDistanceMeters(
+              member.currentLocation.lat,
+              member.currentLocation.lng,
+              zone.center.lat,
+              zone.center.lng
+            );
+            if (dist <= zone.radiusMeters) {
+              if (!member.insideGeofenceIds.includes(zone.id)) {
+                member.insideGeofenceIds.push(zone.id);
+              }
+            }
           }
         }
+
+        circle.geofences.push(zone);
+        await persistCircleAsync(circle, req.user?.uid);
+        broadcastToCircle(code, {type: 'circle:updated', circle});
+        res.json({geofence: zone, circle});
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to create geofence';
+        res.status(500).json({error: msg});
       }
     }
+  );
 
-    circle.geofences.push(zone);
-    saveStore();
-    broadcastToCircle(code, {type: 'circle:updated', circle});
-    res.json({geofence: zone, circle});
-  });
+  // REST endpoint to update a geofence zone
+  app.patch(
+    '/api/circles/:code/geofences/:geofenceId',
+    optionalAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const code = (req.params.code || 'LK-2026').toUpperCase();
+        const {geofenceId} = req.params;
+        const circle = await getOrCreateCircleAsync(
+          code,
+          undefined,
+          req.user?.uid
+        );
+        const zone = circle.geofences.find((g) => g.id === geofenceId);
+        if (!zone) {
+          res.status(404).json({error: 'Geofence tidak ditemukan.'});
+          return;
+        }
 
-  // REST endpoint to update a geofence zone (center / radius / toggles)
-  app.patch('/api/circles/:code/geofences/:geofenceId', (req, res) => {
-    const code = (req.params.code || 'LK-2026').toUpperCase();
-    const {geofenceId} = req.params;
-    const circle = getOrCreateCircle(code);
-    const zone = circle.geofences.find((g) => g.id === geofenceId);
-    if (!zone) {
-      res.status(404).json({error: 'Geofence tidak ditemukan.'});
-      return;
-    }
+        if (req.body.name) zone.name = String(req.body.name).trim();
+        if (req.body.radiusMeters !== undefined) {
+          zone.radiusMeters = Math.max(
+            50,
+            Math.min(50000, Number(req.body.radiusMeters))
+          );
+        }
+        if (
+          req.body.center &&
+          typeof req.body.center.lat === 'number' &&
+          typeof req.body.center.lng === 'number'
+        ) {
+          zone.center = {
+            lat: Number(req.body.center.lat),
+            lng: Number(req.body.center.lng),
+          };
+        }
+        if (req.body.notifyOnEnter !== undefined) {
+          zone.notifyOnEnter = Boolean(req.body.notifyOnEnter);
+        }
+        if (req.body.notifyOnExit !== undefined) {
+          zone.notifyOnExit = Boolean(req.body.notifyOnExit);
+        }
 
-    if (req.body.name) zone.name = String(req.body.name).trim();
-    if (req.body.radiusMeters !== undefined) {
-      zone.radiusMeters = Math.max(
-        50,
-        Math.min(50000, Number(req.body.radiusMeters))
-      );
+        await persistCircleAsync(circle, req.user?.uid);
+        broadcastToCircle(code, {type: 'circle:updated', circle});
+        res.json({geofence: zone, circle});
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to update geofence';
+        res.status(500).json({error: msg});
+      }
     }
-    if (
-      req.body.center &&
-      typeof req.body.center.lat === 'number' &&
-      typeof req.body.center.lng === 'number'
-    ) {
-      zone.center = {
-        lat: Number(req.body.center.lat),
-        lng: Number(req.body.center.lng),
-      };
-    }
-    if (req.body.notifyOnEnter !== undefined) {
-      zone.notifyOnEnter = Boolean(req.body.notifyOnEnter);
-    }
-    if (req.body.notifyOnExit !== undefined) {
-      zone.notifyOnExit = Boolean(req.body.notifyOnExit);
-    }
-
-    saveStore();
-    broadcastToCircle(code, {type: 'circle:updated', circle});
-    res.json({geofence: zone, circle});
-  });
+  );
 
   // REST endpoint to delete a geofence zone
-  app.delete('/api/circles/:code/geofences/:geofenceId', (req, res) => {
-    const code = (req.params.code || 'LK-2026').toUpperCase();
-    const {geofenceId} = req.params;
-    const circle = getOrCreateCircle(code);
-    circle.geofences = circle.geofences.filter((g) => g.id !== geofenceId);
-    for (const m of circle.members) {
-      m.insideGeofenceIds = m.insideGeofenceIds.filter(
-        (id) => id !== geofenceId
-      );
+  app.delete(
+    '/api/circles/:code/geofences/:geofenceId',
+    optionalAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const code = (req.params.code || 'LK-2026').toUpperCase();
+        const {geofenceId} = req.params;
+        const circle = await getOrCreateCircleAsync(
+          code,
+          undefined,
+          req.user?.uid
+        );
+        circle.geofences = circle.geofences.filter((g) => g.id !== geofenceId);
+        for (const m of circle.members) {
+          m.insideGeofenceIds = m.insideGeofenceIds.filter(
+            (id) => id !== geofenceId
+          );
+        }
+        await persistCircleAsync(circle, req.user?.uid);
+        broadcastToCircle(code, {type: 'circle:updated', circle});
+        res.json({circle});
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to delete geofence';
+        res.status(500).json({error: msg});
+      }
     }
-    saveStore();
-    broadcastToCircle(code, {type: 'circle:updated', circle});
-    res.json({circle});
-  });
+  );
 
   // Process incoming GPS location update (shared between HTTP and WebSocket)
-  function processMemberLocationUpdate(
+  async function processMemberLocationUpdate(
     circleCode: string,
     memberId: string,
-    locationInput: Partial<LocationSnapshot> & {lat: number; lng: number}
-  ): {
+    locationInput: Partial<LocationSnapshot> & {lat: number; lng: number},
+    userUid?: string | null
+  ): Promise<{
     circle: CircleRoomState;
     member: TrackedMember | null;
     triggeredAlerts: GpsAlertNotification[];
-  } {
+  }> {
     const code = circleCode.toUpperCase();
-    const circle = getOrCreateCircle(code);
+    const circle = await getOrCreateCircleAsync(code, undefined, userUid);
     const member = circle.members.find((m) => m.id === memberId);
     const triggeredAlerts: GpsAlertNotification[] = [];
 
@@ -637,7 +887,6 @@ async function startServer() {
 
     const now = Date.now();
 
-    // Check if consent expired
     if (
       member.consentStatus === 'granted' &&
       member.consentExpiresAt &&
@@ -656,7 +905,7 @@ async function startServer() {
         lng: null,
       });
       triggeredAlerts.push(alert);
-      saveStore();
+      await persistCircleAsync(circle, userUid);
       return {circle, member, triggeredAlerts};
     }
 
@@ -664,7 +913,6 @@ async function startServer() {
       return {circle, member, triggeredAlerts};
     }
 
-    // Calculate speed if not supplied by GPS hardware and previous location exists
     let computedSpeedKmh =
       typeof locationInput.speedKmh === 'number'
         ? locationInput.speedKmh
@@ -678,7 +926,8 @@ async function startServer() {
           locationInput.lat,
           locationInput.lng
         );
-        computedSpeedKmh = Math.round((distMeters / dtSeconds) * 3.6 * 10) / 10;
+        computedSpeedKmh =
+          Math.round((distMeters / dtSeconds) * 3.6 * 10) / 10;
       } else {
         computedSpeedKmh = 0;
       }
@@ -711,7 +960,6 @@ async function startServer() {
       source: locationInput.source || 'gps',
     };
 
-    // Emit low battery notification when battery drops to <= 20% while not charging
     if (
       snapshot.batteryLevel !== null &&
       snapshot.batteryLevel <= 20 &&
@@ -740,7 +988,6 @@ async function startServer() {
       member.locationHistory = member.locationHistory.slice(-60);
     }
 
-    // Evaluate all Geofences in the circle for Entry / Exit transitions
     const previousInside = new Set(member.insideGeofenceIds || []);
     const nextInside: string[] = [];
 
@@ -794,169 +1041,231 @@ async function startServer() {
     }
 
     member.insideGeofenceIds = nextInside;
-    saveStore();
+    await persistCircleAsync(circle, userUid);
     return {circle, member, triggeredAlerts};
   }
 
   // REST endpoint for updating GPS coordinates & evaluating geofences
-  app.post('/api/circles/:code/members/:memberId/location', (req, res) => {
-    const code = (req.params.code || 'LK-2026').toUpperCase();
-    const {memberId} = req.params;
-    const {
-      lat,
-      lng,
-      accuracyMeters,
-      speedKmh,
-      heading,
-      batteryLevel,
-      isCharging,
-      source,
-    } = req.body;
+  app.post(
+    '/api/circles/:code/members/:memberId/location',
+    optionalAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const code = (req.params.code || 'LK-2026').toUpperCase();
+        const {memberId} = req.params;
+        const {
+          lat,
+          lng,
+          accuracyMeters,
+          speedKmh,
+          heading,
+          batteryLevel,
+          isCharging,
+          source,
+        } = req.body;
 
-    if (typeof lat !== 'number' || typeof lng !== 'number') {
-      res.status(400).json({error: 'Koordinat lat & lng harus berupa angka.'});
-      return;
+        if (typeof lat !== 'number' || typeof lng !== 'number') {
+          res
+            .status(400)
+            .json({error: 'Koordinat lat & lng harus berupa angka.'});
+          return;
+        }
+
+        const result = await processMemberLocationUpdate(
+          code,
+          memberId,
+          {
+            lat,
+            lng,
+            accuracyMeters,
+            speedKmh,
+            heading,
+            batteryLevel,
+            isCharging,
+            source,
+          },
+          req.user?.uid
+        );
+
+        broadcastToCircle(code, {
+          type: 'circle:updated',
+          circle: result.circle,
+          triggeredAlerts: result.triggeredAlerts,
+        });
+
+        res.json(result);
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to update location';
+        res.status(500).json({error: msg});
+      }
     }
+  );
 
-    const result = processMemberLocationUpdate(code, memberId, {
-      lat,
-      lng,
-      accuracyMeters,
-      speedKmh,
-      heading,
-      batteryLevel,
-      isCharging,
-      source,
-    });
+  // REST endpoint to send SOS / Immediate Check-In notification
+  app.post(
+    '/api/circles/:code/members/:memberId/sos',
+    optionalAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const code = (req.params.code || 'LK-2026').toUpperCase();
+        const {memberId} = req.params;
+        const {note, lat, lng, accuracyMeters} = req.body;
+        const circle = await getOrCreateCircleAsync(
+          code,
+          undefined,
+          req.user?.uid
+        );
+        const member = circle.members.find((m) => m.id === memberId);
 
-    broadcastToCircle(code, {
-      type: 'circle:updated',
-      circle: result.circle,
-      triggeredAlerts: result.triggeredAlerts,
-    });
+        if (!member) {
+          res.status(404).json({error: 'Anggota tidak ditemukan.'});
+          return;
+        }
 
-    res.json(result);
-  });
+        const alertLat =
+          typeof lat === 'number' ? lat : member.currentLocation?.lat ?? null;
+        const alertLng =
+          typeof lng === 'number' ? lng : member.currentLocation?.lng ?? null;
 
-  // REST endpoint to send SOS / Immediate Check-In notification with exact GPS coordinates
-  app.post('/api/circles/:code/members/:memberId/sos', (req, res) => {
-    const code = (req.params.code || 'LK-2026').toUpperCase();
-    const {memberId} = req.params;
-    const {note, lat, lng, accuracyMeters} = req.body;
-    const circle = getOrCreateCircle(code);
-    const member = circle.members.find((m) => m.id === memberId);
+        const alert = pushNotification(circle, {
+          circleCode: code,
+          memberId: member.id,
+          memberName: member.name,
+          type: 'sos_signal',
+          title: `Sinyal Darurat / Check-In: ${member.name}`,
+          message:
+            note ||
+            `${member.name} mengirimkan sinyal lokasi prioritas tinggi${alertLat !== null ? ` pada koordinat (${alertLat.toFixed(5)}, ${alertLng?.toFixed(5)})` : ''}.`,
+          lat: alertLat,
+          lng: alertLng,
+          accuracyMeters:
+            accuracyMeters || member.currentLocation?.accuracyMeters,
+        });
 
-    if (!member) {
-      res.status(404).json({error: 'Anggota tidak ditemukan.'});
-      return;
+        await persistCircleAsync(circle, req.user?.uid);
+        broadcastToCircle(code, {
+          type: 'circle:updated',
+          circle,
+          triggeredAlerts: [alert],
+        });
+        res.json({alert, circle});
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to send SOS signal';
+        res.status(500).json({error: msg});
+      }
     }
-
-    const alertLat =
-      typeof lat === 'number' ? lat : member.currentLocation?.lat ?? null;
-    const alertLng =
-      typeof lng === 'number' ? lng : member.currentLocation?.lng ?? null;
-
-    const alert = pushNotification(circle, {
-      circleCode: code,
-      memberId: member.id,
-      memberName: member.name,
-      type: 'sos_signal',
-      title: `Sinyal Darurat / Check-In: ${member.name}`,
-      message:
-        note ||
-        `${member.name} mengirimkan sinyal lokasi prioritas tinggi${alertLat !== null ? ` pada koordinat (${alertLat.toFixed(5)}, ${alertLng?.toFixed(5)})` : ''}.`,
-      lat: alertLat,
-      lng: alertLng,
-      accuracyMeters: accuracyMeters || member.currentLocation?.accuracyMeters,
-    });
-
-    saveStore();
-    broadcastToCircle(code, {
-      type: 'circle:updated',
-      circle,
-      triggeredAlerts: [alert],
-    });
-    res.json({alert, circle});
-  });
+  );
 
   // REST endpoint to update member battery telemetry directly
-  app.patch('/api/circles/:code/members/:memberId/battery', (req, res) => {
-    const code = (req.params.code || 'LK-2026').toUpperCase();
-    const {memberId} = req.params;
-    const {batteryLevel, isCharging} = req.body as {
-      batteryLevel?: number;
-      isCharging?: boolean;
-    };
+  app.patch(
+    '/api/circles/:code/members/:memberId/battery',
+    optionalAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const code = (req.params.code || 'LK-2026').toUpperCase();
+        const {memberId} = req.params;
+        const {batteryLevel, isCharging} = req.body as {
+          batteryLevel?: number;
+          isCharging?: boolean;
+        };
 
-    const circle = getOrCreateCircle(code);
-    const member = circle.members.find((m) => m.id === memberId);
-    if (!member) {
-      res.status(404).json({error: 'Anggota tidak ditemukan.'});
-      return;
+        const circle = await getOrCreateCircleAsync(
+          code,
+          undefined,
+          req.user?.uid
+        );
+        const member = circle.members.find((m) => m.id === memberId);
+        if (!member) {
+          res.status(404).json({error: 'Anggota tidak ditemukan.'});
+          return;
+        }
+
+        const now = Date.now();
+        const prevBattery = member.currentLocation?.batteryLevel ?? null;
+        const nextBattery =
+          typeof batteryLevel === 'number'
+            ? Math.max(0, Math.min(100, Math.round(batteryLevel)))
+            : prevBattery ?? 92;
+        const nextCharging =
+          typeof isCharging === 'boolean'
+            ? isCharging
+            : member.currentLocation?.isCharging ?? false;
+
+        const triggeredAlerts: GpsAlertNotification[] = [];
+
+        if (member.currentLocation) {
+          member.currentLocation.batteryLevel = nextBattery;
+          member.currentLocation.isCharging = nextCharging;
+          member.lastSeenAt = now;
+        }
+
+        if (
+          nextBattery <= 20 &&
+          !nextCharging &&
+          (prevBattery === null || prevBattery > 20)
+        ) {
+          const alert = pushNotification(circle, {
+            circleCode: code,
+            memberId: member.id,
+            memberName: member.name,
+            type: 'low_battery',
+            title: `Baterai Lemah (${nextBattery}%): ${member.name}`,
+            message: `Daya baterai perangkat ${member.name} turun ke ${nextBattery}%${
+              member.currentLocation
+                ? ` di koordinat (${member.currentLocation.lat.toFixed(5)}, ${member.currentLocation.lng.toFixed(5)})`
+                : ''
+            }.`,
+            lat: member.currentLocation?.lat ?? null,
+            lng: member.currentLocation?.lng ?? null,
+            accuracyMeters: member.currentLocation
+              ? Math.round(member.currentLocation.accuracyMeters)
+              : undefined,
+          });
+          triggeredAlerts.push(alert);
+        }
+
+        await persistCircleAsync(circle, req.user?.uid);
+        broadcastToCircle(code, {
+          type: 'circle:updated',
+          circle,
+          triggeredAlerts,
+        });
+        res.json({member, circle, triggeredAlerts});
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error ? error.message : 'Failed to update battery';
+        res.status(500).json({error: msg});
+      }
     }
-
-    const now = Date.now();
-    const prevBattery = member.currentLocation?.batteryLevel ?? null;
-    const nextBattery =
-      typeof batteryLevel === 'number'
-        ? Math.max(0, Math.min(100, Math.round(batteryLevel)))
-        : prevBattery ?? 92;
-    const nextCharging =
-      typeof isCharging === 'boolean'
-        ? isCharging
-        : member.currentLocation?.isCharging ?? false;
-
-    const triggeredAlerts: GpsAlertNotification[] = [];
-
-    if (member.currentLocation) {
-      member.currentLocation.batteryLevel = nextBattery;
-      member.currentLocation.isCharging = nextCharging;
-      member.lastSeenAt = now;
-    }
-
-    if (
-      nextBattery <= 20 &&
-      !nextCharging &&
-      (prevBattery === null || prevBattery > 20)
-    ) {
-      const alert = pushNotification(circle, {
-        circleCode: code,
-        memberId: member.id,
-        memberName: member.name,
-        type: 'low_battery',
-        title: `Baterai Lemah (${nextBattery}%): ${member.name}`,
-        message: `Daya baterai perangkat ${member.name} turun ke ${nextBattery}%${
-          member.currentLocation
-            ? ` di koordinat (${member.currentLocation.lat.toFixed(5)}, ${member.currentLocation.lng.toFixed(5)})`
-            : ''
-        }.`,
-        lat: member.currentLocation?.lat ?? null,
-        lng: member.currentLocation?.lng ?? null,
-        accuracyMeters: member.currentLocation
-          ? Math.round(member.currentLocation.accuracyMeters)
-          : undefined,
-      });
-      triggeredAlerts.push(alert);
-    }
-
-    saveStore();
-    broadcastToCircle(code, {
-      type: 'circle:updated',
-      circle,
-      triggeredAlerts,
-    });
-    res.json({member, circle, triggeredAlerts});
-  });
+  );
 
   // Clear notifications
-  app.delete('/api/circles/:code/notifications', (req, res) => {
-    const code = (req.params.code || 'LK-2026').toUpperCase();
-    const circle = getOrCreateCircle(code);
-    circle.notifications = [];
-    saveStore();
-    broadcastToCircle(code, {type: 'circle:updated', circle});
-    res.json({circle});
-  });
+  app.delete(
+    '/api/circles/:code/notifications',
+    optionalAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const code = (req.params.code || 'LK-2026').toUpperCase();
+        const circle = await getOrCreateCircleAsync(
+          code,
+          undefined,
+          req.user?.uid
+        );
+        circle.notifications = [];
+        await persistCircleAsync(circle, req.user?.uid);
+        broadcastToCircle(code, {type: 'circle:updated', circle});
+        res.json({circle});
+      } catch (error: unknown) {
+        const msg =
+          error instanceof Error
+            ? error.message
+            : 'Failed to clear notifications';
+        res.status(500).json({error: msg});
+      }
+    }
+  );
 
   // WebSocket real-time channel
   wss.on('connection', (ws) => {
@@ -967,7 +1276,7 @@ async function startServer() {
     };
     clients.add(conn);
 
-    ws.on('message', (raw) => {
+    ws.on('message', async (raw) => {
       try {
         const data = JSON.parse(String(raw));
 
@@ -975,14 +1284,14 @@ async function startServer() {
           const code = String(data.circleCode || 'LK-2026').toUpperCase();
           conn.circleCode = code;
           conn.memberId = data.memberId || null;
-          const circle = getOrCreateCircle(code);
+          const circle = await getOrCreateCircleAsync(code);
 
           if (conn.memberId) {
             const member = circle.members.find((m) => m.id === conn.memberId);
             if (member) {
               member.isOnline = true;
               member.lastSeenAt = Date.now();
-              saveStore();
+              await persistCircleAsync(circle);
             }
           }
 
@@ -998,7 +1307,7 @@ async function startServer() {
             typeof data.lat === 'number' &&
             typeof data.lng === 'number'
           ) {
-            const result = processMemberLocationUpdate(code, memberId, {
+            const result = await processMemberLocationUpdate(code, memberId, {
               lat: data.lat,
               lng: data.lng,
               accuracyMeters: data.accuracyMeters,
@@ -1020,7 +1329,7 @@ async function startServer() {
       }
     });
 
-    ws.on('close', () => {
+    ws.on('close', async () => {
       clients.delete(conn);
       if (conn.memberId && conn.circleCode) {
         const circle = circlesStore[conn.circleCode];
@@ -1034,7 +1343,7 @@ async function startServer() {
             if (member) {
               member.isOnline = false;
               member.lastSeenAt = Date.now();
-              saveStore();
+              await persistCircleAsync(circle);
               broadcastToCircle(conn.circleCode, {
                 type: 'circle:updated',
                 circle,
@@ -1061,7 +1370,9 @@ async function startServer() {
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`LacakKita real-time GPS server running on http://0.0.0.0:${PORT}`);
+    console.log(
+      `TrackFam real-time PostgreSQL GPS server running on http://0.0.0.0:${PORT}`
+    );
   });
 }
 
