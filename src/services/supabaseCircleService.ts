@@ -51,15 +51,22 @@ export async function ensureSupabaseInitialized(): Promise<boolean> {
   return Boolean(getSupabaseClient());
 }
 
+function isDummyDemoId(id: string): boolean {
+  return id.startsWith('mem-nadia-') || id.startsWith('mem-reza-');
+}
+
 export function mergeMembersIntoCircle(
   baseCircle: CircleRoomState,
   incomingMembers: TrackedMember[]
 ): CircleRoomState {
   const byId = new Map<string, TrackedMember>();
   for (const m of baseCircle.members) {
-    byId.set(m.id, m);
+    if (!isDummyDemoId(m.id)) {
+      byId.set(m.id, m);
+    }
   }
   for (const inc of incomingMembers) {
+    if (isDummyDemoId(inc.id)) continue;
     const prev = byId.get(inc.id);
     if (!prev || (inc.lastSeenAt || 0) >= (prev.lastSeenAt || 0)) {
       byId.set(inc.id, inc);
@@ -102,64 +109,77 @@ export async function fetchCircleFromSupabase(
         ? (circleRow.state_json as CircleRoomState)
         : getLocalCircle(normalized);
 
+    baseCircle.members = (baseCircle.members || []).filter(
+      (m) => !isDummyDemoId(m.id)
+    );
+
     if (Array.isArray(memberRows) && memberRows.length > 0) {
       const convertedMembers: TrackedMember[] = (
         memberRows as SupabaseMemberRow[]
-      ).map((row) => {
-        const existing = baseCircle.members.find(
-          (m) => m.id === row.member_id
-        );
-        const nowMs = Number(row.last_seen_at) || Date.now();
-        const hasCoords =
-          typeof row.lat === 'number' &&
-          typeof row.lng === 'number' &&
-          !Number.isNaN(row.lat) &&
-          !Number.isNaN(row.lng);
+      )
+        .filter((row) => !isDummyDemoId(row.member_id))
+        .map((row) => {
+          const existing = baseCircle.members.find(
+            (m) => m.id === row.member_id
+          );
+          const nowMs = Number(row.last_seen_at) || Date.now();
+          const hasCoords =
+            typeof row.lat === 'number' &&
+            typeof row.lng === 'number' &&
+            !Number.isNaN(row.lat) &&
+            !Number.isNaN(row.lng);
 
-        const snap =
-          hasCoords && row.consent_status === 'granted'
-            ? {
-                lat: row.lat!,
-                lng: row.lng!,
-                accuracyMeters: row.accuracy_meters ?? 12,
-                speedKmh: row.speed_kmh ?? 0,
-                heading: row.heading ?? null,
-                altitudeMeters: null,
-                batteryLevel: row.battery_level ?? 92,
-                isCharging: Boolean(row.is_charging),
-                timestamp: nowMs,
-                source: 'gps' as const,
-              }
-            : null;
+          // In Zenly mode: 'granted' = Live GPS, 'paused' = Frozen (keep last coordinate visible), 'revoked' = Ghost (hide location)
+          const showLocationOnMap =
+            row.consent_status === 'granted' || row.consent_status === 'paused';
 
-        return {
-          id: row.member_id,
-          circleCode: normalized,
-          name: row.name,
-          roleLabel: row.role_label || 'Anggota Keluarga',
-          avatarColor: row.avatar_color || '#0284c7',
-          consentStatus: (row.consent_status as ConsentStatus) || 'granted',
-          shareDuration: (row.share_duration as ShareDuration) || 'always',
-          consentGrantedAt: existing?.consentGrantedAt ?? nowMs,
-          consentExpiresAt: existing?.consentExpiresAt ?? null,
-          consentNote:
-            existing?.consentNote ||
-            'Tersinkronisasi real-time melalui Supabase.',
-          isOnline: row.is_online !== false,
-          lastSeenAt: nowMs,
-          currentLocation: snap,
-          locationHistory: existing?.locationHistory?.length
-            ? snap
-              ? [...existing.locationHistory.slice(-40), snap]
-              : existing.locationHistory
-            : snap
-              ? [snap]
-              : [],
-          insideGeofenceIds: existing?.insideGeofenceIds ?? [],
-        };
-      });
+          const snap =
+            hasCoords && showLocationOnMap
+              ? {
+                  lat: row.lat!,
+                  lng: row.lng!,
+                  accuracyMeters: row.accuracy_meters ?? 12,
+                  speedKmh: row.speed_kmh ?? 0,
+                  heading: row.heading ?? null,
+                  altitudeMeters: null,
+                  batteryLevel: row.battery_level ?? 92,
+                  isCharging: Boolean(row.is_charging),
+                  timestamp: nowMs,
+                  source: 'gps' as const,
+                }
+              : null;
 
-      return mergeMembersIntoCircle(baseCircle, convertedMembers);
+          return {
+            id: row.member_id,
+            circleCode: normalized,
+            name: row.name,
+            roleLabel: row.role_label || '🔥 Live di TrackFam',
+            avatarColor: row.avatar_color || '#0284c7',
+            consentStatus: (row.consent_status as ConsentStatus) || 'granted',
+            shareDuration: (row.share_duration as ShareDuration) || 'always',
+            consentGrantedAt: existing?.consentGrantedAt ?? nowMs,
+            consentExpiresAt: existing?.consentExpiresAt ?? null,
+            consentNote:
+              existing?.consentNote ||
+              'Tersinkronisasi real-time melalui Supabase.',
+            isOnline: row.is_online !== false,
+            lastSeenAt: nowMs,
+            currentLocation: snap,
+            locationHistory: existing?.locationHistory?.length
+              ? snap
+                ? [...existing.locationHistory.slice(-40), snap]
+                : existing.locationHistory
+              : snap
+                ? [snap]
+                : [],
+            insideGeofenceIds: existing?.insideGeofenceIds ?? [],
+          };
+        });
+
+      return {
+        ...baseCircle,
+        members: convertedMembers,
+      };
     }
 
     return circleRow ? baseCircle : null;

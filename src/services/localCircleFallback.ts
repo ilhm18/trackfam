@@ -59,6 +59,10 @@ function makeSnapshot(
   };
 }
 
+function isDummyDemoMemberId(id: string): boolean {
+  return id.startsWith('mem-nadia-') || id.startsWith('mem-reza-');
+}
+
 function createInitialLocalCircle(code: string): CircleRoomState {
   const normalized = code.trim().toUpperCase() || 'LK-2026';
   const now = Date.now();
@@ -66,7 +70,7 @@ function createInitialLocalCircle(code: string): CircleRoomState {
   const homeZone: GeofenceZone = {
     id: `gf-home-${normalized}`,
     circleCode: normalized,
-    name: 'Rumah Utama Keluarga',
+    name: 'Basecamp / Rumah',
     category: 'home',
     center: {lat: -6.2088, lng: 106.8456},
     radiusMeters: 400,
@@ -77,102 +81,13 @@ function createInitialLocalCircle(code: string): CircleRoomState {
     createdAt: now - 3600 * 1000 * 12,
   };
 
-  const officeZone: GeofenceZone = {
-    id: `gf-office-${normalized}`,
-    circleCode: normalized,
-    name: 'Kantor Sudirman Central',
-    category: 'office',
-    center: {lat: -6.2155, lng: 106.8224},
-    radiusMeters: 350,
-    notifyOnEnter: true,
-    notifyOnExit: true,
-    notifyOnAccuracyDrop: false,
-    createdByMemberId: 'system',
-    createdAt: now - 3600 * 1000 * 10,
-  };
-
-  const nadiaCurrent = makeSnapshot(-6.2092, 106.8461, now - 20 * 1000, 88, false);
-  const rezaCurrent: LocationSnapshot = {
-    lat: -6.2152,
-    lng: 106.8229,
-    accuracyMeters: 11.2,
-    speedKmh: 24.5,
-    heading: 215,
-    altitudeMeters: 21,
-    batteryLevel: 74,
-    isCharging: true,
-    timestamp: now - 15 * 1000,
-    source: 'gps',
-  };
-
-  const demoMembers: TrackedMember[] = [
-    {
-      id: `mem-nadia-${normalized}`,
-      circleCode: normalized,
-      name: 'Nadia Putri',
-      roleLabel: 'Keluarga · Izin Aktif',
-      avatarColor: '#10b981',
-      consentStatus: 'granted',
-      shareDuration: 'always',
-      consentGrantedAt: now - 3600 * 1000 * 5,
-      consentExpiresAt: null,
-      consentNote: 'Berbagi lokasi perjalanan pulang & zona aman rumah.',
-      isOnline: true,
-      lastSeenAt: now - 20 * 1000,
-      currentLocation: nadiaCurrent,
-      locationHistory: [
-        makeSnapshot(-6.2112, 106.8428, now - 600 * 1000, 89, false),
-        makeSnapshot(-6.2101, 106.8445, now - 300 * 1000, 88, false),
-        nadiaCurrent,
-      ],
-      insideGeofenceIds: [homeZone.id],
-    },
-    {
-      id: `mem-reza-${normalized}`,
-      circleCode: normalized,
-      name: 'Reza Mahendra',
-      roleLabel: 'Keluarga · Perjalanan',
-      avatarColor: '#0ea5e9',
-      consentStatus: 'granted',
-      shareDuration: '8h',
-      consentGrantedAt: now - 3600 * 1000 * 2,
-      consentExpiresAt: now + 3600 * 1000 * 6,
-      consentNote: 'Izin pantau rute perjalanan menuju kantor.',
-      isOnline: true,
-      lastSeenAt: now - 15 * 1000,
-      currentLocation: rezaCurrent,
-      locationHistory: [
-        makeSnapshot(-6.2189, 106.819, now - 540 * 1000, 72, true),
-        makeSnapshot(-6.2168, 106.8211, now - 240 * 1000, 73, true),
-        rezaCurrent,
-      ],
-      insideGeofenceIds: [officeZone.id],
-    },
-  ];
-
   return {
     circleCode: normalized,
-    circleName: `Keluarga TrackFam (${normalized})`,
-    createdAt: now - 3600 * 1000 * 24,
-    members: demoMembers,
-    geofences: [homeZone, officeZone],
-    notifications: [
-      {
-        id: `notif-init-${now}`,
-        circleCode: normalized,
-        memberId: demoMembers[0].id,
-        memberName: demoMembers[0].name,
-        type: 'geofence_enter',
-        title: 'Memasuki Zona Aman',
-        message: `${demoMembers[0].name} berada di dalam radius Rumah Utama Keluarga.`,
-        geofenceId: homeZone.id,
-        geofenceName: homeZone.name,
-        lat: -6.2092,
-        lng: 106.8461,
-        timestamp: now - 60 * 1000,
-        readByMemberIds: [],
-      },
-    ],
+    circleName: `Circle TrackFam (${normalized})`,
+    createdAt: now,
+    members: [],
+    geofences: [homeZone],
+    notifications: [],
     consentRequests: [],
   };
 }
@@ -182,13 +97,17 @@ export function getLocalCircle(code: string): CircleRoomState {
   try {
     const raw = localStorage.getItem(`${STORAGE_PREFIX}${normalized}`);
     if (raw) {
-      return JSON.parse(raw) as CircleRoomState;
+      const parsed = JSON.parse(raw) as CircleRoomState;
+      parsed.members = (parsed.members || []).filter(
+        (m) => !isDummyDemoMemberId(m.id)
+      );
+      return parsed;
     }
   } catch {
     // fallback to default
   }
   const initial = createInitialLocalCircle(normalized);
-  saveLocalCircle(initial);
+  saveLocalCircle(initial, true);
   return initial;
 }
 
@@ -709,7 +628,8 @@ export function localDeleteGeofence(
 
 export function localSendSos(
   code: string,
-  memberId: string
+  memberId: string,
+  customNote?: string
 ): {circle: CircleRoomState; alert: GpsAlertNotification | null} {
   const circle = getLocalCircle(code);
   const member = circle.members.find((m) => m.id === memberId);
@@ -721,8 +641,12 @@ export function localSendSos(
     memberId: member.id,
     memberName: member.name,
     type: 'sos_signal',
-    title: `Sinyal Darurat / Check-In: ${member.name}`,
-    message: `${member.name} mengirimkan sinyal darurat / check-in lokasi saat ini.`,
+    title: customNote
+      ? `Sapaan Zenly: ${member.name}`
+      : `Sinyal Darurat / Check-In: ${member.name}`,
+    message:
+      customNote ||
+      `${member.name} mengirimkan sinyal darurat / check-in lokasi saat ini.`,
     lat: member.currentLocation?.lat ?? null,
     lng: member.currentLocation?.lng ?? null,
     timestamp: now,

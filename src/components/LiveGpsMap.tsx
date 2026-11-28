@@ -86,9 +86,18 @@ function MemberMarkerItem({
   const [markerRef, marker] = useAdvancedMarkerRef();
   const loc = member.currentLocation;
 
-  if (!loc || member.consentStatus !== 'granted') {
+  if (
+    !loc ||
+    (member.consentStatus !== 'granted' && member.consentStatus !== 'paused')
+  ) {
     return null;
   }
+
+  const isFrozen = member.consentStatus === 'paused';
+  const speedKmh =
+    typeof loc.speedKmh === 'number' && !Number.isNaN(loc.speedKmh)
+      ? Math.round(loc.speedKmh)
+      : 0;
 
   const initials = member.name
     .split(' ')
@@ -148,9 +157,18 @@ function MemberMarkerItem({
             <span>{member.name}</span>
             {isCurrentUser && (
               <span className="text-sky-600 dark:text-sky-400 font-normal">
-                (Anda)
+                (Kamu)
               </span>
             )}
+            {isFrozen ? (
+              <span className="text-cyan-600 dark:text-cyan-400 font-medium text-[11px]">
+                · ❄️ Beku
+              </span>
+            ) : speedKmh >= 2 ? (
+              <span className="text-amber-600 dark:text-amber-400 font-mono text-[11px]">
+                · 🚀 {speedKmh} km/j
+              </span>
+            ) : null}
             <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">
               ·
             </span>
@@ -173,9 +191,11 @@ function MemberMarkerItem({
             className={`w-10 h-10 rounded-full flex items-center justify-center text-white font-bold text-xs shadow-md border-2 transition-transform ${
               isSelected
                 ? 'border-white ring-2 ring-sky-500 scale-105'
-                : isLowBattery
-                  ? 'border-rose-500 ring-2 ring-rose-500/40'
-                  : 'border-white dark:border-slate-900'
+                : isFrozen
+                  ? 'border-cyan-400 ring-2 ring-cyan-400/40'
+                  : isLowBattery
+                    ? 'border-rose-500 ring-2 ring-rose-500/40'
+                    : 'border-white dark:border-slate-900'
             }`}
           >
             {initials}
@@ -666,7 +686,11 @@ function InteractiveFallbackMap({
 
         {/* Member GPS Accuracy Radius & Breadcrumb Trails */}
         {members.map((member) => {
-          if (member.consentStatus !== 'granted' || !member.currentLocation) {
+          if (
+            (member.consentStatus !== 'granted' &&
+              member.consentStatus !== 'paused') ||
+            !member.currentLocation
+          ) {
             return null;
           }
           const loc = member.currentLocation;
@@ -775,7 +799,17 @@ function InteractiveFallbackMap({
       {/* Active Consented Member Markers */}
       {members.map((member) => {
         const loc = member.currentLocation;
-        if (!loc || member.consentStatus !== 'granted') return null;
+        if (
+          !loc ||
+          (member.consentStatus !== 'granted' &&
+            member.consentStatus !== 'paused')
+        )
+          return null;
+        const isFrozen = member.consentStatus === 'paused';
+        const speedKmh =
+          typeof loc.speedKmh === 'number' && !Number.isNaN(loc.speedKmh)
+            ? Math.round(loc.speedKmh)
+            : 0;
         const pos = latLngToScreen({lat: loc.lat, lng: loc.lng});
         const isSelected = member.id === selectedMemberId;
         const isCurrentUser = member.id === currentMemberId;
@@ -816,9 +850,18 @@ function InteractiveFallbackMap({
               <span>{member.name}</span>
               {isCurrentUser && (
                 <span className="text-sky-600 dark:text-sky-400 font-normal">
-                  (Anda)
+                  (Kamu)
                 </span>
               )}
+              {isFrozen ? (
+                <span className="text-cyan-600 dark:text-cyan-400 font-medium text-[11px]">
+                  · ❄️ Beku
+                </span>
+              ) : speedKmh >= 2 ? (
+                <span className="text-amber-600 dark:text-amber-400 font-mono text-[11px]">
+                  · 🚀 {speedKmh} km/j
+                </span>
+              ) : null}
               <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">
                 ·
               </span>
@@ -841,9 +884,11 @@ function InteractiveFallbackMap({
               className={`w-10 h-10 rounded-full flex items-center justify-center text-white font-bold text-xs shadow-md border-2 transition-transform ${
                 isSelected
                   ? 'border-white ring-2 ring-sky-500 scale-105'
-                  : isLowBattery
-                    ? 'border-rose-500 ring-2 ring-rose-500/40'
-                    : 'border-white dark:border-slate-900'
+                  : isFrozen
+                    ? 'border-cyan-400 ring-2 ring-cyan-400/40'
+                    : isLowBattery
+                      ? 'border-rose-500 ring-2 ring-rose-500/40'
+                      : 'border-white dark:border-slate-900'
               }`}
             >
               {initials}
@@ -854,7 +899,8 @@ function InteractiveFallbackMap({
 
       {/* Selected Member Popup Info Card */}
       {selectedMember &&
-        selectedMember.consentStatus === 'granted' &&
+        (selectedMember.consentStatus === 'granted' ||
+          selectedMember.consentStatus === 'paused') &&
         selectedMember.currentLocation && (
           <div
             data-stop-map-drag="true"

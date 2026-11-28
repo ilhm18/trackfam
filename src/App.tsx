@@ -33,8 +33,6 @@ import {
   Link2,
   MessageCircle,
   ExternalLink,
-  LogIn,
-  LogOut,
 } from 'lucide-react';
 import {useAuth} from './context/AuthContext.tsx';
 import type {
@@ -168,11 +166,11 @@ function formatDurationLabel(d: ShareDuration): string {
 function formatConsentStatusLabel(status: ConsentStatus): string {
   switch (status) {
     case 'granted':
-      return 'Izin Aktif';
+      return '🟢 Live GPS';
     case 'paused':
-      return 'Dijeda Sementara';
+      return '❄️ Lokasi Beku';
     case 'revoked':
-      return 'Izin Dicabut';
+      return '👻 Mode Hantu';
     case 'pending':
       return 'Menunggu Persetujuan';
   }
@@ -214,7 +212,7 @@ function playNotificationTone(type: GpsAlertNotification['type']) {
 
 export default function App() {
   // Mandatory GMP Demo Key Quota State
-  const {user, signInWithGoogle, signOutUser, getAuthHeaders} = useAuth();
+  const {user, getAuthHeaders} = useAuth();
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
 
   const authFetch = useCallback(
@@ -432,7 +430,9 @@ export default function App() {
   });
 
   const [showJoinConsentModal, setShowJoinConsentModal] = useState<boolean>(
-    () => incomingInviteParams.isJoinLink
+    () =>
+      incomingInviteParams.isJoinLink ||
+      !localStorage.getItem('lacakkita_onboarded')
   );
   const [joinName, setJoinName] = useState<string>(() => {
     if (incomingInviteParams.targetName) {
@@ -443,7 +443,7 @@ export default function App() {
   });
   const [joinRole, setJoinRole] = useState<string>(() => {
     const saved = localStorage.getItem('lacakkita_member_role');
-    return saved && saved !== 'Pemilik Lingkaran' ? saved : 'Anggota Keluarga';
+    return saved && saved !== 'Pemilik Lingkaran' ? saved : '🔥 Live';
   });
   const [joinDuration, setJoinDuration] = useState<ShareDuration>(
     () => incomingInviteParams.duration || 'always'
@@ -1083,9 +1083,11 @@ export default function App() {
         localStorage.setItem('lacakkita_member_name', memberObj.name);
         localStorage.setItem('lacakkita_member_role', memberObj.roleLabel);
         localStorage.setItem('lacakkita_auto_gps', 'true');
+        localStorage.setItem('lacakkita_onboarded', 'true');
 
         if (updatedCircle) {
           setCircleState(updatedCircle);
+          void syncCircleToSupabase(updatedCircle, newMemberId);
         }
         setSelectedMemberId(newMemberId);
         setShowJoinConsentModal(false);
@@ -1104,6 +1106,23 @@ export default function App() {
       setIsJoiningSubmitting(false);
     }
   };
+
+  // Auto-resume GPS for returning onboarded users (Zenly zero-login persistence)
+  const autoResumedRef = useRef(false);
+  useEffect(() => {
+    if (autoResumedRef.current) return;
+    const isOnboarded = localStorage.getItem('lacakkita_onboarded') === 'true';
+    const savedId = localStorage.getItem('lacakkita_member_id');
+    const savedAutoGps = localStorage.getItem('lacakkita_auto_gps') === 'true';
+    if (isOnboarded && savedId) {
+      autoResumedRef.current = true;
+      void handleRegisterOrActivateMyDevice().then((activeId) => {
+        if (activeId && savedAutoGps) {
+          startGpsWatchForMember(activeId);
+        }
+      });
+    }
+  }, [handleRegisterOrActivateMyDevice, startGpsWatchForMember]);
 
   useEffect(() => {
     return () => {
@@ -1410,26 +1429,28 @@ export default function App() {
     [interactionMode, manualTargetMemberId, pushLocationToServer]
   );
 
-  // Send Emergency SOS / Check-In Alert
-  const handleSendSosCheckIn = async (memberId: string) => {
+  // Send Emergency SOS / Check-In or Zenly Emoji Poke Alert
+  const handleSendSosCheckIn = async (memberId: string, customNote?: string) => {
     try {
       const res = await authFetch(
         `/api/circles/${encodeURIComponent(circleCode)}/members/${encodeURIComponent(memberId)}/sos`,
         {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({}),
+          body: JSON.stringify({note: customNote}),
         }
       );
       if (!res.ok) throw new Error('Static mode');
       const data = await res.json();
       if (data.circle) {
         setCircleState(data.circle);
+        void syncCircleToSupabase(data.circle, currentMemberId);
         if (data.alert) handleIncomingAlerts([data.alert]);
       }
     } catch {
-      const localRes = localSendSos(circleCode, memberId);
+      const localRes = localSendSos(circleCode, memberId, customNote);
       setCircleState(localRes.circle);
+      void syncCircleToSupabase(localRes.circle, currentMemberId);
       if (localRes.alert) handleIncomingAlerts([localRes.alert]);
     }
   };
@@ -1750,34 +1771,18 @@ export default function App() {
           </span>
         </div>
 
-        {/* Simple Right Controls */}
+        {/* Simple Right Controls (Zenly No-Login Nickname Pill) */}
         <div className="flex items-center gap-1.5">
-          {user ? (
-            <div className="flex items-center gap-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-2.5 py-1 rounded-md">
-              <span className="text-slate-700 dark:text-slate-200 font-medium truncate max-w-[120px]">
-                {user.displayName || user.email?.split('@')[0]}
-              </span>
-              <button
-                type="button"
-                onClick={() => void signOutUser()}
-                className="text-slate-400 hover:text-rose-500 transition-colors"
-                title="Keluar akun Google"
-                aria-label="Keluar akun"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void signInWithGoogle()}
-              className="px-2.5 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md text-slate-700 dark:text-slate-200 font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-              title="Masuk dengan Akun Google untuk sinkronisasi akun lintas perangkat"
-            >
-              <LogIn className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
-              <span>Masuk Google</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setShowJoinConsentModal(true)}
+            className="px-2.5 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md text-slate-700 dark:text-slate-200 font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            title="Ubah nama panggilan & mood Zenly tanpa login"
+          >
+            <span className="w-2 h-2 rounded-full bg-emerald-500" />
+            <span className="truncate max-w-[120px]">{myProfileName}</span>
+            <span className="text-[10px] text-slate-400">({myRoleLabel})</span>
+          </button>
 
           {browserNotifPermission !== 'granted' && (
             <button
@@ -1963,6 +1968,78 @@ export default function App() {
                       </div>
                     )}
 
+                    {/* Zenly Ghost Mode Switcher (Live / Beku / Hantu) */}
+                    {currentMember && (
+                      <div className="pt-1">
+                        <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                          <span>Mode Privasi Zenly (Ghost Mode):</span>
+                          <span className="font-medium text-slate-700 dark:text-slate-300">
+                            {currentMember.consentStatus === 'granted'
+                              ? '🟢 Live Real-Time'
+                              : currentMember.consentStatus === 'paused'
+                                ? '❄️ Lokasi Dibekukan'
+                                : '👻 Sembunyi di Peta'}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1.5 bg-slate-200/70 dark:bg-slate-900 p-1 rounded-lg text-xs">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void handleUpdateMemberConsent(
+                                currentMember.id,
+                                'granted',
+                                'always'
+                              );
+                              if (!isGpsSharingActive) {
+                                startGpsWatchForMember(currentMember.id);
+                              }
+                            }}
+                            className={`py-1.5 px-2 rounded-md font-semibold transition-all ${
+                              currentMember.consentStatus === 'granted'
+                                ? 'bg-emerald-600 text-white shadow-xs'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                            }`}
+                          >
+                            🟢 Live
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleUpdateMemberConsent(
+                                currentMember.id,
+                                'paused'
+                              )
+                            }
+                            className={`py-1.5 px-2 rounded-md font-semibold transition-all ${
+                              currentMember.consentStatus === 'paused'
+                                ? 'bg-cyan-600 text-white shadow-xs'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                            }`}
+                            title="Bekukan posisi terakhir Anda di peta tanpa update pergerakan baru"
+                          >
+                            ❄️ Beku
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleUpdateMemberConsent(
+                                currentMember.id,
+                                'revoked'
+                              )
+                            }
+                            className={`py-1.5 px-2 rounded-md font-semibold transition-all ${
+                              currentMember.consentStatus === 'revoked'
+                                ? 'bg-slate-800 dark:bg-slate-700 text-white shadow-xs'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                            }`}
+                            title="Sembunyikan pin Anda sepenuhnya dari peta"
+                          >
+                            👻 Hantu
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     {/* Primary Quick Actions */}
                     <div className="flex items-center gap-2 pt-0.5">
                       <button
@@ -1977,8 +2054,8 @@ export default function App() {
                         <Radio className="w-3.5 h-3.5" />
                         <span>
                           {isGpsSharingActive
-                            ? 'GPS Saya Aktif'
-                            : 'Aktifkan GPS Saya'}
+                            ? 'GPS Live Aktif'
+                            : 'Nyalakan GPS Live'}
                         </span>
                       </button>
 
@@ -1988,7 +2065,7 @@ export default function App() {
                         className="py-2 px-3 rounded-lg text-xs font-semibold bg-sky-600 hover:bg-sky-500 text-white flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
                       >
                         <Share2 className="w-3.5 h-3.5" />
-                        <span>Bagikan Link</span>
+                        <span>Undang Teman</span>
                       </button>
 
                       {currentMember && (
@@ -1998,7 +2075,7 @@ export default function App() {
                             void handleSendSosCheckIn(currentMember.id)
                           }
                           className="py-2 px-2.5 text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 border border-rose-200/70 dark:border-rose-800/50 rounded-lg flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
-                          title="Kirim sinyal darurat / Check-In lokasi ke keluarga"
+                          title="Kirim sinyal darurat / Check-In lokasi"
                         >
                           <AlertTriangle className="w-3.5 h-3.5" />
                           <span>SOS</span>
@@ -2084,11 +2161,13 @@ export default function App() {
                         expandedMemberToolsId === member.id;
 
                       let distanceFromMe: string | null = null;
+                      let isHangingOutTogether = false;
                       if (
                         !isMe &&
                         loc &&
                         currentMember?.currentLocation &&
-                        member.consentStatus === 'granted'
+                        (member.consentStatus === 'granted' ||
+                          member.consentStatus === 'paused')
                       ) {
                         const dist = computeDistanceMeters(
                           {
@@ -2098,6 +2177,7 @@ export default function App() {
                           {lat: loc.lat, lng: loc.lng}
                         );
                         distanceFromMe = formatDistance(dist);
+                        isHangingOutTogether = dist <= 120;
                       }
 
                       const activeZoneNames = geofences
@@ -2127,7 +2207,8 @@ export default function App() {
                                 setSelectedMemberId(member.id);
                                 if (
                                   loc &&
-                                  member.consentStatus === 'granted'
+                                  (member.consentStatus === 'granted' ||
+                                    member.consentStatus === 'paused')
                                 ) {
                                   panMapTo({lat: loc.lat, lng: loc.lng}, 16);
                                 }
@@ -2141,14 +2222,15 @@ export default function App() {
                             {/* Main Info Column */}
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-1.5 min-w-0">
+                                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                                   <button
                                     type="button"
                                     onClick={() => {
                                       setSelectedMemberId(member.id);
                                       if (
                                         loc &&
-                                        member.consentStatus === 'granted'
+                                        (member.consentStatus === 'granted' ||
+                                          member.consentStatus === 'paused')
                                       ) {
                                         panMapTo(
                                           {lat: loc.lat, lng: loc.lng},
@@ -2162,13 +2244,19 @@ export default function App() {
                                   </button>
                                   {isMe && (
                                     <span className="text-xs text-sky-600 dark:text-sky-400 shrink-0">
-                                      (Anda)
+                                      (Kamu)
+                                    </span>
+                                  )}
+                                  {isHangingOutTogether && (
+                                    <span className="px-1.5 py-0.5 text-[10px] font-bold bg-amber-500/15 text-amber-600 dark:text-amber-400 rounded-md shrink-0">
+                                      🔥 Sedang Bersama!
                                     </span>
                                   )}
                                 </div>
 
                                 {/* Clean Battery Indicator */}
-                                {member.consentStatus === 'granted' && (
+                                {(member.consentStatus === 'granted' ||
+                                  member.consentStatus === 'paused') && (
                                   <div
                                     className={`flex items-center gap-1 font-mono tabular-nums text-xs shrink-0 ${bat.textColor}`}
                                     title={`Baterai: ${bat.pct}% (${bat.statusText})`}
@@ -2195,14 +2283,29 @@ export default function App() {
                                     </span>
                                   ) : (
                                     <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                                      Lokasi Aktif
+                                      🟢 Live
                                     </span>
                                   )
+                                ) : member.consentStatus === 'paused' ? (
+                                  <span className="text-cyan-600 dark:text-cyan-400 font-medium">
+                                    ❄️ Lokasi Beku
+                                  </span>
                                 ) : (
-                                  <span className="text-amber-600 dark:text-amber-400 font-medium">
-                                    Izin Nonaktif
+                                  <span className="text-slate-400 dark:text-slate-500 font-medium">
+                                    👻 Mode Hantu
                                   </span>
                                 )}
+                                {loc &&
+                                  typeof loc.speedKmh === 'number' &&
+                                  loc.speedKmh >= 2 &&
+                                  member.consentStatus === 'granted' && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="font-mono text-amber-600 dark:text-amber-400 font-semibold">
+                                        🚀 {Math.round(loc.speedKmh)} km/j
+                                      </span>
+                                    </>
+                                  )}
                                 {distanceFromMe && (
                                   <>
                                     <span aria-hidden="true">·</span>
@@ -2211,23 +2314,26 @@ export default function App() {
                                     </span>
                                   </>
                                 )}
-                                {loc && member.consentStatus === 'granted' && (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span>
-                                      {new Date(
-                                        loc.timestamp
-                                      ).toLocaleTimeString('id-ID', {
-                                        hour: '2-digit',
-                                        minute: '2-digit',
-                                      })}
-                                    </span>
-                                  </>
-                                )}
+                                {loc &&
+                                  (member.consentStatus === 'granted' ||
+                                    member.consentStatus === 'paused') && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>
+                                        {new Date(
+                                          loc.timestamp
+                                        ).toLocaleTimeString('id-ID', {
+                                          hour: '2-digit',
+                                          minute: '2-digit',
+                                        })}
+                                      </span>
+                                    </>
+                                  )}
                               </div>
 
                               {/* Slim Visual Battery Bar */}
-                              {member.consentStatus === 'granted' && (
+                              {(member.consentStatus === 'granted' ||
+                                member.consentStatus === 'paused') && (
                                 <div className="w-full h-1 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden mt-2">
                                   <div
                                     style={{width: `${bat.pct}%`}}
@@ -2240,22 +2346,25 @@ export default function App() {
 
                           {/* Simple Action Footer */}
                           <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/70 flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5">
-                              {member.consentStatus === 'granted' && loc && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setSelectedMemberId(member.id);
-                                    panMapTo({lat: loc.lat, lng: loc.lng}, 16);
-                                  }}
-                                  className="px-2.5 py-1 text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
-                                >
-                                  <MapPin className="w-3 h-3 text-sky-500" />
-                                  <span>Lihat Peta</span>
-                                </button>
-                              )}
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {(member.consentStatus === 'granted' ||
+                                member.consentStatus === 'paused') &&
+                                loc && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedMemberId(member.id);
+                                      panMapTo({lat: loc.lat, lng: loc.lng}, 16);
+                                    }}
+                                    className="px-2.5 py-1 text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+                                  >
+                                    <MapPin className="w-3 h-3 text-sky-500" />
+                                    <span>Lacak</span>
+                                  </button>
+                                )}
 
-                              {member.consentStatus === 'granted' &&
+                              {(member.consentStatus === 'granted' ||
+                                member.consentStatus === 'paused') &&
                                 loc &&
                                 !isMe && (
                                   <button
@@ -2267,6 +2376,22 @@ export default function App() {
                                     <span>Rute</span>
                                   </button>
                                 )}
+
+                              {!isMe && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleSendSosCheckIn(
+                                      member.id,
+                                      `👋 ${myProfileName} menyapa ${member.name} di peta TrackFam! ("Lagi di mana nih?")`
+                                    )
+                                  }
+                                  className="px-2.5 py-1 text-xs font-medium bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 rounded-md flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+                                  title="Kirim sapaan real-time ala Zenly"
+                                >
+                                  <span>👋 Sapa</span>
+                                </button>
+                              )}
                             </div>
 
                             <div className="flex items-center gap-2">
@@ -3281,7 +3406,7 @@ export default function App() {
           );
         })()}
 
-      {/* Modal 1-Klik Penerima Undangan Keluarga (Muncul Otomatis Saat Keluarga Membuka Link) */}
+      {/* Modal Zenly Instant Onboarding Tanpa Login (Muncul Otomatis untuk Pengguna Baru / Link Undangan) */}
       {showJoinConsentModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-4">
@@ -3292,18 +3417,27 @@ export default function App() {
                 </div>
                 <div>
                   <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                    Undangan Keluarga TrackFam
+                    Masuk Peta TrackFam (Tanpa Login)
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Anda diundang oleh{' '}
-                    <strong className="text-slate-800 dark:text-slate-200">
-                      {incomingInviteParams.inviterName}
-                    </strong>{' '}
-                    untuk saling berbagi lokasi GPS & baterai di Keluarga{' '}
+                    {incomingInviteParams.isJoinLink ? (
+                      <>
+                        Kamu diundang oleh{' '}
+                        <strong className="text-slate-800 dark:text-slate-200">
+                          {incomingInviteParams.inviterName}
+                        </strong>{' '}
+                        ke Circle{' '}
+                      </>
+                    ) : (
+                      <>
+                        Konsep seperti <strong>Zenly</strong> — cukup isi nama
+                        panggilan & statusmu untuk gabung ke Circle{' '}
+                      </>
+                    )}
                     <strong className="font-mono text-sky-600 dark:text-sky-400">
                       {circleCode}
-                    </strong>
-                    .
+                    </strong>{' '}
+                    secara real-time.
                   </p>
                 </div>
               </div>
@@ -3311,7 +3445,7 @@ export default function App() {
                 type="button"
                 onClick={() => setShowJoinConsentModal(false)}
                 className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                aria-label="Tutup undangan"
+                aria-label="Tutup modal"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -3323,30 +3457,31 @@ export default function App() {
             >
               <div className="space-y-1">
                 <label className="font-medium text-slate-700 dark:text-slate-300 block">
-                  Nama Anda di Peta Keluarga
+                  Nama Panggilanmu di Peta
                 </label>
                 <input
                   type="text"
                   required
                   value={joinName}
                   onChange={(e) => setJoinName(e.target.value)}
-                  placeholder="Contoh: Ibu Sari, Ayah Hendra, Kakak Dina"
+                  placeholder="Contoh: Ilham, Rizky, Sari, Ayah"
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 font-medium"
                 />
               </div>
 
               <div className="space-y-1.5">
                 <label className="font-medium text-slate-700 dark:text-slate-300 block">
-                  Peran / Hubungan Keluarga
+                  Status / Mood Zenly Kamu Saat Ini
                 </label>
                 <div className="flex flex-wrap gap-1.5">
                   {[
-                    'Ibu',
-                    'Ayah',
-                    'Anak',
-                    'Pasangan',
-                    'Kakak / Adik',
-                    'Anggota Keluarga',
+                    '🔥 Live',
+                    '🏠 Di Rumah',
+                    '🛵 OTW',
+                    '☕ Nongkrong',
+                    '💼 Kerja',
+                    '🎓 Kampus / Sekolah',
+                    '🎮 Santai',
                   ].map((role) => (
                     <button
                       key={role}
@@ -3366,30 +3501,27 @@ export default function App() {
 
               <div className="space-y-1">
                 <label className="font-medium text-slate-700 dark:text-slate-300 block">
-                  Durasi Izin Berbagi Lokasi GPS
+                  Kode Circle / Tongkrongan / Keluarga
                 </label>
-                <select
-                  value={joinDuration}
-                  onChange={(e) =>
-                    setJoinDuration(e.target.value as ShareDuration)
-                  }
-                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
-                >
-                  <option value="always">
-                    Selalu Aktif (Hingga Saya Cabut Izin)
-                  </option>
-                  <option value="24h">24 Jam (Sehari Penuh)</option>
-                  <option value="8h">8 Jam (Perjalanan / Aktivitas)</option>
-                  <option value="1h">1 Jam</option>
-                </select>
+                <input
+                  type="text"
+                  value={circleInput}
+                  onChange={(e) => {
+                    const val = e.target.value.toUpperCase();
+                    setCircleInput(val);
+                    if (val.trim()) setCircleCode(val.trim());
+                  }}
+                  placeholder="Contoh: LK-2026"
+                  className="w-full px-3 py-2 font-mono font-bold bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-sky-600 dark:text-sky-400"
+                />
               </div>
 
               <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-lg flex items-start gap-2.5 text-[11px] text-slate-700 dark:text-slate-300">
                 <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
                 <span>
-                  Dengan menekan tombol di bawah, browser akan meminta izin
-                  lokasi GPS perangkat Anda. Anda memegang kendali penuh dan
-                  dapat menekan <strong>Cabut Izin</strong> kapan saja.
+                  Tanpa daftar akun atau login! Kamu juga bisa mengganti mode ke{' '}
+                  <strong>🟢 Live</strong>, <strong>❄️ Beku</strong>, atau{' '}
+                  <strong>👻 Hantu</strong> kapan saja seperti di Zenly.
                 </span>
               </div>
 
@@ -3402,13 +3534,16 @@ export default function App() {
                   <Radio className="w-4 h-4" />
                   <span>
                     {isJoiningSubmitting
-                      ? 'Menghubungkan ke Lingkaran Keluarga...'
-                      : 'Setujui & Aktifkan Lokasi GPS Saya'}
+                      ? 'Menghubungkan ke Peta...'
+                      : 'Masuk Peta & Nyalakan GPS Live'}
                   </span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => setShowJoinConsentModal(false)}
+                  onClick={() => {
+                    localStorage.setItem('lacakkita_onboarded', 'true');
+                    setShowJoinConsentModal(false);
+                  }}
                   className="w-full py-1.5 text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
                 >
                   Lihat Peta Saja Tanpa Mengaktifkan GPS

@@ -53,7 +53,8 @@ export async function loadCircleFromDb(
             parsedLng !== null &&
             !Number.isNaN(parsedLat) &&
             !Number.isNaN(parsedLng) &&
-            existing.consentStatus === 'granted'
+            (existing.consentStatus === 'granted' ||
+              existing.consentStatus === 'paused')
           ) {
             existing.currentLocation = {
               lat: parsedLat,
@@ -102,7 +103,7 @@ export async function loadCircleFromDb(
             shareDuration: row.shareDuration as ShareDuration,
             consentGrantedAt: rowUpdatedMs,
             consentExpiresAt: null,
-            consentNote: 'Tersinkronisasi melalui database PostgreSQL.',
+            consentNote: 'Tersinkronisasi melalui database.',
             isOnline: true,
             lastSeenAt: rowUpdatedMs,
             currentLocation: snap,
@@ -114,6 +115,11 @@ export async function loadCircleFromDb(
 
       parsed.members = Array.from(existingById.values());
     }
+
+    parsed.members = (parsed.members || []).filter(
+      (m) =>
+        !m.id.startsWith('mem-nadia-') && !m.id.startsWith('mem-reza-')
+    );
 
     return parsed;
   } catch (error) {

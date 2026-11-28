@@ -103,9 +103,11 @@ function mergeCircleStates(
 ): CircleRoomState {
   const memberMap = new Map<string, TrackedMember>();
   for (const m of base.members) {
+    if (m.id.startsWith('mem-nadia-') || m.id.startsWith('mem-reza-')) continue;
     memberMap.set(m.id, m);
   }
   for (const m of incoming.members) {
+    if (m.id.startsWith('mem-nadia-') || m.id.startsWith('mem-reza-')) continue;
     const prev = memberMap.get(m.id);
     if (!prev || (m.lastSeenAt || 0) >= (prev.lastSeenAt || 0)) {
       memberMap.set(m.id, m);
