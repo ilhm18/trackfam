@@ -22,6 +22,7 @@ export interface LocationSnapshot {
 
 export interface TrackedMember {
   id: string;
+  deviceCode?: string;
   circleCode: string;
   name: string;
   roleLabel: string; // e.g., "Keluarga", "Teman", "Rekan Kerja", "Perangkat Saya"

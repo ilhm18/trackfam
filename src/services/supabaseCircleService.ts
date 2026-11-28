@@ -10,6 +10,7 @@ import {getLocalCircle} from './localCircleFallback.ts';
 
 interface SupabaseMemberRow {
   member_id: string;
+  device_code?: string | null;
   circle_code: string;
   name: string;
   role_label: string;
@@ -96,7 +97,7 @@ export async function fetchCircleFromSupabase(
       supabase
         .from('trackfam_members')
         .select('*')
-        .eq('circle_code', normalized),
+        .or(`circle_code.eq.${normalized},device_code.eq.${normalized}`),
     ]);
 
     const circleRow = circleRes.data;
@@ -109,6 +110,7 @@ export async function fetchCircleFromSupabase(
         ? (circleRow.state_json as CircleRoomState)
         : getLocalCircle(normalized);
 
+    baseCircle.circleCode = normalized;
     baseCircle.members = (baseCircle.members || []).filter(
       (m) => !isDummyDemoId(m.id)
     );
@@ -151,9 +153,10 @@ export async function fetchCircleFromSupabase(
 
           return {
             id: row.member_id,
+            deviceCode: row.device_code || row.circle_code || normalized,
             circleCode: normalized,
             name: row.name,
-            roleLabel: row.role_label || '🔥 Live di TrackFam',
+            roleLabel: row.role_label || '🔥 Live',
             avatarColor: row.avatar_color || '#0284c7',
             consentStatus: (row.consent_status as ConsentStatus) || 'granted',
             shareDuration: (row.share_duration as ShareDuration) || 'always',
@@ -185,6 +188,80 @@ export async function fetchCircleFromSupabase(
     return circleRow ? baseCircle : null;
   } catch {
     return null;
+  }
+}
+
+export async function connectToDeviceCodeInSupabase(
+  targetInputCode: string,
+  myMemberId: string | null,
+  myDeviceCode: string,
+  myOldCircleCode: string
+): Promise<{resolvedCircleCode: string; circle: CircleRoomState | null}> {
+  const cleanedTarget = targetInputCode.trim().toUpperCase();
+  const cleanedMyDevice = myDeviceCode.trim().toUpperCase();
+  const cleanedOldCircle = myOldCircleCode.trim().toUpperCase();
+
+  await ensureSupabaseInitialized();
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    return {resolvedCircleCode: cleanedTarget, circle: null};
+  }
+
+  let resolvedCircleCode = cleanedTarget;
+
+  try {
+    // 1. Check if targetInputCode matches any existing device_code or circle_code in trackfam_members
+    const {data: matchedRows} = await supabase
+      .from('trackfam_members')
+      .select('member_id, device_code, circle_code')
+      .or(`device_code.eq.${cleanedTarget},circle_code.eq.${cleanedTarget}`);
+
+    if (Array.isArray(matchedRows) && matchedRows.length > 0) {
+      const exactDeviceMatch = matchedRows.find(
+        (r) =>
+          typeof r.device_code === 'string' &&
+          r.device_code.toUpperCase() === cleanedTarget
+      );
+      if (exactDeviceMatch?.circle_code) {
+        resolvedCircleCode = exactDeviceMatch.circle_code.toUpperCase();
+      } else if (matchedRows[0]?.circle_code) {
+        resolvedCircleCode = matchedRows[0].circle_code.toUpperCase();
+      }
+    }
+
+    // 2. Move my device (and any members already connected with myOldCircleCode) into resolvedCircleCode so both families/devices merge seamlessly
+    const orFilters = [`device_code.eq.${cleanedMyDevice}`];
+    if (myMemberId) {
+      orFilters.push(`member_id.eq.${myMemberId}`);
+    }
+    if (cleanedOldCircle) {
+      orFilters.push(`circle_code.eq.${cleanedOldCircle}`);
+    }
+
+    await supabase
+      .from('trackfam_members')
+      .update({
+        circle_code: resolvedCircleCode,
+        updated_at: new Date().toISOString(),
+      })
+      .or(orFilters.join(','));
+
+    // Also ensure any member whose device_code === cleanedTarget has circle_code === resolvedCircleCode
+    await supabase
+      .from('trackfam_members')
+      .update({
+        circle_code: resolvedCircleCode,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('device_code', cleanedTarget);
+
+    const freshCircle = await fetchCircleFromSupabase(resolvedCircleCode);
+    return {
+      resolvedCircleCode,
+      circle: freshCircle,
+    };
+  } catch {
+    return {resolvedCircleCode, circle: null};
   }
 }
 
@@ -226,13 +303,14 @@ export async function syncCircleToSupabase(
       {onConflict: 'circle_code'}
     );
 
-    // Only upsert the active/modified member (or non-demo members) so Device A never overwrites Device B's fresh coordinates
+    // Only upsert the active/modified member so Device A never overwrites Device B's fresh coordinates
     const targetMembers = activeMemberId
       ? circle.members.filter((m) => m.id === activeMemberId)
       : circle.members;
 
     const membersToUpsert = targetMembers.map((m) => ({
       member_id: m.id,
+      device_code: m.deviceCode || normalized,
       circle_code: normalized,
       name: m.name,
       role_label: m.roleLabel,
@@ -252,9 +330,19 @@ export async function syncCircleToSupabase(
     }));
 
     if (membersToUpsert.length > 0) {
-      await supabase
+      const {error} = await supabase
         .from('trackfam_members')
         .upsert(membersToUpsert, {onConflict: 'member_id'});
+
+      // Fallback if the user hasn't run the new SQL with device_code column yet
+      if (error) {
+        const legacyMembers = membersToUpsert.map(
+          ({device_code: _dc, ...rest}) => rest
+        );
+        await supabase
+          .from('trackfam_members')
+          .upsert(legacyMembers, {onConflict: 'member_id'});
+      }
     }
   } catch {
     // Table might not be created yet; Realtime Broadcast + Presence still works

@@ -203,6 +203,7 @@ export function localRegisterOrUpdateMember(
   code: string,
   payload: {
     id?: string;
+    deviceCode?: string;
     name: string;
     roleLabel?: string;
     avatarColor?: string;
@@ -248,9 +249,10 @@ export function localRegisterOrUpdateMember(
   if (!member) {
     member = {
       id: memberId,
+      deviceCode: payload.deviceCode || circle.circleCode,
       circleCode: circle.circleCode,
       name: payload.name.trim(),
-      roleLabel: payload.roleLabel || 'Anggota Keluarga',
+      roleLabel: payload.roleLabel || '🔥 Live',
       avatarColor: autoColor,
       consentStatus: status,
       shareDuration: duration,
@@ -269,6 +271,8 @@ export function localRegisterOrUpdateMember(
     circle.members.push(member);
   } else {
     member.name = payload.name.trim();
+    if (payload.deviceCode) member.deviceCode = payload.deviceCode;
+    member.circleCode = circle.circleCode;
     if (payload.roleLabel) member.roleLabel = payload.roleLabel;
     member.consentStatus = status;
     member.shareDuration = duration;
