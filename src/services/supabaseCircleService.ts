@@ -226,12 +226,133 @@ export async function fetchCircleFromSupabase(
   }
 }
 
+export interface CodeOwnerPreview {
+  found: boolean;
+  inputCode: string;
+  resolvedCircleCode: string;
+  ownerName: string | null;
+  circleName: string | null;
+  memberCount: number;
+  memberNames: string[];
+}
+
+export async function lookupCodeOwnerInSupabase(
+  rawCode: string
+): Promise<CodeOwnerPreview> {
+  const cleaned = rawCode.trim().toUpperCase();
+  const fallback: CodeOwnerPreview = {
+    found: false,
+    inputCode: cleaned,
+    resolvedCircleCode: cleaned,
+    ownerName: null,
+    circleName: null,
+    memberCount: 0,
+    memberNames: [],
+  };
+  if (!cleaned || cleaned.length < 3) return fallback;
+
+  await ensureSupabaseInitialized();
+  const supabase = getSupabaseClient();
+  if (!supabase) return fallback;
+
+  try {
+    const [membersRes, circlesRes] = await Promise.all([
+      supabase
+        .from('trackfam_members')
+        .select('member_id, device_code, circle_code, name')
+        .or(`device_code.eq.${cleaned},circle_code.eq.${cleaned}`),
+      supabase
+        .from('trackfam_circles')
+        .select('circle_code, circle_name, owner_device_code, owner_name')
+        .or(`circle_code.eq.${cleaned},owner_device_code.eq.${cleaned}`)
+        .limit(1),
+    ]);
+
+    const matchedMembers = (
+      (membersRes.data as Array<{
+        member_id: string;
+        device_code?: string | null;
+        circle_code: string;
+        name: string;
+      }>) || []
+    ).filter((r) => !isDummyDemoMember(r));
+
+    const matchedCircle =
+      Array.isArray(circlesRes.data) && circlesRes.data.length > 0
+        ? (circlesRes.data[0] as {
+            circle_code: string;
+            circle_name?: string | null;
+            owner_device_code?: string | null;
+            owner_name?: string | null;
+          })
+        : null;
+
+    if (matchedMembers.length === 0 && !matchedCircle) {
+      return fallback;
+    }
+
+    const exactDeviceOwner = matchedMembers.find(
+      (r) =>
+        typeof r.device_code === 'string' &&
+        r.device_code.toUpperCase() === cleaned
+    );
+
+    const resolvedCircleCode = (
+      exactDeviceOwner?.circle_code ||
+      matchedMembers[0]?.circle_code ||
+      matchedCircle?.circle_code ||
+      cleaned
+    ).toUpperCase();
+
+    // Fetch all members currently in that resolved circle for accurate count & names
+    let allCircleMembers = matchedMembers;
+    if (resolvedCircleCode) {
+      const {data: fullRows} = await supabase
+        .from('trackfam_members')
+        .select('member_id, device_code, circle_code, name')
+        .eq('circle_code', resolvedCircleCode);
+      if (Array.isArray(fullRows) && fullRows.length > 0) {
+        allCircleMembers = (
+          fullRows as Array<{
+            member_id: string;
+            device_code?: string | null;
+            circle_code: string;
+            name: string;
+          }>
+        ).filter((r) => !isDummyDemoMember(r));
+      }
+    }
+
+    const ownerName =
+      exactDeviceOwner?.name ||
+      matchedCircle?.owner_name ||
+      allCircleMembers[0]?.name ||
+      null;
+
+    return {
+      found: true,
+      inputCode: cleaned,
+      resolvedCircleCode,
+      ownerName,
+      circleName: matchedCircle?.circle_name || `Keluarga ${resolvedCircleCode}`,
+      memberCount: allCircleMembers.length,
+      memberNames: allCircleMembers.map((m) => m.name).slice(0, 5),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 export async function connectToDeviceCodeInSupabase(
   targetInputCode: string,
   myMemberId: string | null,
   myDeviceCode: string,
   myOldCircleCode: string
-): Promise<{resolvedCircleCode: string; circle: CircleRoomState | null}> {
+): Promise<{
+  resolvedCircleCode: string;
+  ownerName: string | null;
+  circle: CircleRoomState | null;
+}> {
   const cleanedTarget = targetInputCode.trim().toUpperCase();
   const cleanedMyDevice = myDeviceCode.trim().toUpperCase();
   const cleanedOldCircle = myOldCircleCode.trim().toUpperCase();
@@ -239,19 +360,45 @@ export async function connectToDeviceCodeInSupabase(
   await ensureSupabaseInitialized();
   const supabase = getSupabaseClient();
   if (!supabase) {
-    return {resolvedCircleCode: cleanedTarget, circle: null};
+    return {resolvedCircleCode: cleanedTarget, ownerName: null, circle: null};
   }
 
   let resolvedCircleCode = cleanedTarget;
+  let ownerName: string | null = null;
 
   try {
-    // 1. Check if targetInputCode matches any existing device_code or circle_code in trackfam_members
-    const {data: matchedRows} = await supabase
-      .from('trackfam_members')
-      .select('member_id, device_code, circle_code')
-      .or(`device_code.eq.${cleanedTarget},circle_code.eq.${cleanedTarget}`);
+    // 1. Check both trackfam_members and trackfam_circles for targetInputCode
+    const [membersRes, circlesRes] = await Promise.all([
+      supabase
+        .from('trackfam_members')
+        .select('member_id, device_code, circle_code, name')
+        .or(`device_code.eq.${cleanedTarget},circle_code.eq.${cleanedTarget}`),
+      supabase
+        .from('trackfam_circles')
+        .select('circle_code, owner_device_code, owner_name')
+        .or(`circle_code.eq.${cleanedTarget},owner_device_code.eq.${cleanedTarget}`)
+        .limit(1),
+    ]);
 
-    if (Array.isArray(matchedRows) && matchedRows.length > 0) {
+    const matchedRows = (
+      (membersRes.data as Array<{
+        member_id: string;
+        device_code?: string | null;
+        circle_code: string;
+        name: string;
+      }>) || []
+    ).filter((r) => !isDummyDemoMember(r));
+
+    const matchedCircle =
+      Array.isArray(circlesRes.data) && circlesRes.data.length > 0
+        ? (circlesRes.data[0] as {
+            circle_code: string;
+            owner_device_code?: string | null;
+            owner_name?: string | null;
+          })
+        : null;
+
+    if (matchedRows.length > 0) {
       const exactDeviceMatch = matchedRows.find(
         (r) =>
           typeof r.device_code === 'string' &&
@@ -259,9 +406,14 @@ export async function connectToDeviceCodeInSupabase(
       );
       if (exactDeviceMatch?.circle_code) {
         resolvedCircleCode = exactDeviceMatch.circle_code.toUpperCase();
+        ownerName = exactDeviceMatch.name || null;
       } else if (matchedRows[0]?.circle_code) {
         resolvedCircleCode = matchedRows[0].circle_code.toUpperCase();
+        ownerName = matchedRows[0].name || null;
       }
+    } else if (matchedCircle?.circle_code) {
+      resolvedCircleCode = matchedCircle.circle_code.toUpperCase();
+      ownerName = matchedCircle.owner_name || null;
     }
 
     // 2. Move my device (and any members already connected with myOldCircleCode) into resolvedCircleCode so both families/devices merge seamlessly
@@ -269,17 +421,28 @@ export async function connectToDeviceCodeInSupabase(
     if (myMemberId) {
       orFilters.push(`member_id.eq.${myMemberId}`);
     }
-    if (cleanedOldCircle) {
+    if (cleanedOldCircle && cleanedOldCircle !== resolvedCircleCode) {
       orFilters.push(`circle_code.eq.${cleanedOldCircle}`);
     }
 
-    await supabase
+    const {error: moveErr} = await supabase
       .from('trackfam_members')
       .update({
         circle_code: resolvedCircleCode,
+        joined_via_code: cleanedTarget,
         updated_at: new Date().toISOString(),
       })
       .or(orFilters.join(','));
+
+    if (moveErr) {
+      await supabase
+        .from('trackfam_members')
+        .update({
+          circle_code: resolvedCircleCode,
+          updated_at: new Date().toISOString(),
+        })
+        .or(orFilters.join(','));
+    }
 
     // Also ensure any member whose device_code === cleanedTarget has circle_code === resolvedCircleCode
     await supabase
@@ -293,16 +456,22 @@ export async function connectToDeviceCodeInSupabase(
     const freshCircle = await fetchCircleFromSupabase(resolvedCircleCode);
     return {
       resolvedCircleCode,
+      ownerName,
       circle: freshCircle,
     };
   } catch {
-    return {resolvedCircleCode, circle: null};
+    return {resolvedCircleCode, ownerName, circle: null};
   }
 }
 
 export async function syncCircleToSupabase(
   circle: CircleRoomState,
-  activeMemberId?: string | null
+  activeMemberId?: string | null,
+  options?: {
+    ownerDeviceCode?: string;
+    ownerName?: string;
+    joinedViaCode?: string;
+  }
 ): Promise<void> {
   await ensureSupabaseInitialized();
   const supabase = getSupabaseClient();
@@ -328,15 +497,35 @@ export async function syncCircleToSupabase(
 
   // 2. Persist to Supabase Postgres tables (trackfam_circles & trackfam_members)
   try {
-    await supabase.from('trackfam_circles').upsert(
-      {
-        circle_code: normalized,
-        circle_name: circle.circleName,
-        state_json: circle,
-        updated_at: new Date().toISOString(),
-      },
-      {onConflict: 'circle_code'}
-    );
+    const circlePayload: Record<string, unknown> = {
+      circle_code: normalized,
+      circle_name: circle.circleName,
+      state_json: circle,
+      updated_at: new Date().toISOString(),
+    };
+    if (options?.ownerDeviceCode) {
+      circlePayload.owner_device_code = options.ownerDeviceCode.toUpperCase();
+    }
+    if (options?.ownerName) {
+      circlePayload.owner_name = options.ownerName;
+    }
+
+    const {error: circleErr} = await supabase
+      .from('trackfam_circles')
+      .upsert(circlePayload, {onConflict: 'circle_code'});
+
+    if (circleErr) {
+      // Fallback if user hasn't run the SQL migration adding owner_device_code / owner_name yet
+      await supabase.from('trackfam_circles').upsert(
+        {
+          circle_code: normalized,
+          circle_name: circle.circleName,
+          state_json: circle,
+          updated_at: new Date().toISOString(),
+        },
+        {onConflict: 'circle_code'}
+      );
+    }
 
     // Only upsert the active/modified member so Device A never overwrites Device B's fresh coordinates
     const targetMembers = activeMemberId
@@ -347,6 +536,7 @@ export async function syncCircleToSupabase(
       member_id: m.id,
       device_code: m.deviceCode || normalized,
       circle_code: normalized,
+      joined_via_code: options?.joinedViaCode || null,
       name: m.name,
       role_label: m.roleLabel,
       avatar_color: m.avatarColor,
@@ -369,14 +559,22 @@ export async function syncCircleToSupabase(
         .from('trackfam_members')
         .upsert(membersToUpsert, {onConflict: 'member_id'});
 
-      // Fallback if the user hasn't run the new SQL with device_code column yet
+      // Fallback if the user hasn't run the new SQL with joined_via_code / device_code column yet
       if (error) {
-        const legacyMembers = membersToUpsert.map(
-          ({device_code: _dc, ...rest}) => rest
+        const noJoinedVia = membersToUpsert.map(
+          ({joined_via_code: _jv, ...rest}) => rest
         );
-        await supabase
+        const {error: err2} = await supabase
           .from('trackfam_members')
-          .upsert(legacyMembers, {onConflict: 'member_id'});
+          .upsert(noJoinedVia, {onConflict: 'member_id'});
+        if (err2) {
+          const legacyMembers = noJoinedVia.map(
+            ({device_code: _dc, ...rest}) => rest
+          );
+          await supabase
+            .from('trackfam_members')
+            .upsert(legacyMembers, {onConflict: 'member_id'});
+        }
       }
     }
   } catch {
