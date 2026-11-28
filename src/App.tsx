@@ -3324,7 +3324,7 @@ export default function App() {
                   required
                   value={inviteTargetName}
                   onChange={(e) => setInviteTargetName(e.target.value)}
-                  placeholder="Contoh: Nadia Putri, Andi Pratama"
+                  placeholder="Contoh: Ibu, Ayah, Kakak"
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
                 />
               </div>

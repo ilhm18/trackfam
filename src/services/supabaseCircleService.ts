@@ -52,8 +52,27 @@ export async function ensureSupabaseInitialized(): Promise<boolean> {
   return Boolean(getSupabaseClient());
 }
 
-function isDummyDemoId(id: string): boolean {
-  return id.startsWith('mem-nadia-') || id.startsWith('mem-reza-');
+function isDummyDemoMember(member: {
+  id?: string;
+  member_id?: string;
+  name?: string;
+}): boolean {
+  const id = (member.id || member.member_id || '').toLowerCase();
+  const name = (member.name || '').trim().toLowerCase();
+  return (
+    id.startsWith('mem-nadia-') ||
+    id.startsWith('mem-reza-') ||
+    id.startsWith('demo-') ||
+    name === 'nadia putri' ||
+    name === 'reza mahendra'
+  );
+}
+
+function isDummyDemoGeofence(gf: {name?: string}): boolean {
+  const name = (gf.name || '').trim().toLowerCase();
+  return (
+    name === 'rumah utama keluarga' || name === 'kantor sudirman central'
+  );
 }
 
 export function mergeMembersIntoCircle(
@@ -62,12 +81,12 @@ export function mergeMembersIntoCircle(
 ): CircleRoomState {
   const byId = new Map<string, TrackedMember>();
   for (const m of baseCircle.members) {
-    if (!isDummyDemoId(m.id)) {
+    if (!isDummyDemoMember(m)) {
       byId.set(m.id, m);
     }
   }
   for (const inc of incomingMembers) {
-    if (isDummyDemoId(inc.id)) continue;
+    if (isDummyDemoMember(inc)) continue;
     const prev = byId.get(inc.id);
     if (!prev || (inc.lastSeenAt || 0) >= (prev.lastSeenAt || 0)) {
       byId.set(inc.id, inc);
@@ -75,6 +94,9 @@ export function mergeMembersIntoCircle(
   }
   return {
     ...baseCircle,
+    geofences: (baseCircle.geofences || []).filter(
+      (g) => !isDummyDemoGeofence(g)
+    ),
     members: Array.from(byId.values()),
   };
 }
@@ -112,14 +134,27 @@ export async function fetchCircleFromSupabase(
 
     baseCircle.circleCode = normalized;
     baseCircle.members = (baseCircle.members || []).filter(
-      (m) => !isDummyDemoId(m.id)
+      (m) => !isDummyDemoMember(m)
+    );
+    baseCircle.geofences = (baseCircle.geofences || []).filter(
+      (g) => !isDummyDemoGeofence(g)
     );
 
     if (Array.isArray(memberRows) && memberRows.length > 0) {
-      const convertedMembers: TrackedMember[] = (
-        memberRows as SupabaseMemberRow[]
-      )
-        .filter((row) => !isDummyDemoId(row.member_id))
+      const typedRows = memberRows as SupabaseMemberRow[];
+      const demoRowIds = typedRows
+        .filter((row) => isDummyDemoMember(row))
+        .map((row) => row.member_id);
+
+      if (demoRowIds.length > 0) {
+        void supabase
+          .from('trackfam_members')
+          .delete()
+          .in('member_id', demoRowIds);
+      }
+
+      const convertedMembers: TrackedMember[] = typedRows
+        .filter((row) => !isDummyDemoMember(row))
         .map((row) => {
           const existing = baseCircle.members.find(
             (m) => m.id === row.member_id

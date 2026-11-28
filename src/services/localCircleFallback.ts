@@ -59,48 +59,60 @@ function makeSnapshot(
   };
 }
 
-function isDummyDemoMemberId(id: string): boolean {
-  return id.startsWith('mem-nadia-') || id.startsWith('mem-reza-');
+function isDummyDemoMember(member: {id?: string; name?: string}): boolean {
+  const id = (member.id || '').toLowerCase();
+  const name = (member.name || '').trim().toLowerCase();
+  return (
+    id.startsWith('mem-nadia-') ||
+    id.startsWith('mem-reza-') ||
+    id.startsWith('demo-') ||
+    name === 'nadia putri' ||
+    name === 'reza mahendra'
+  );
+}
+
+function isDummyDemoGeofence(gf: {name?: string}): boolean {
+  const name = (gf.name || '').trim().toLowerCase();
+  return (
+    name === 'rumah utama keluarga' || name === 'kantor sudirman central'
+  );
 }
 
 function createInitialLocalCircle(code: string): CircleRoomState {
-  const normalized = code.trim().toUpperCase() || 'LK-2026';
+  const normalized = code.trim().toUpperCase() || 'TF-LOCAL';
   const now = Date.now();
-
-  const homeZone: GeofenceZone = {
-    id: `gf-home-${normalized}`,
-    circleCode: normalized,
-    name: 'Basecamp / Rumah',
-    category: 'home',
-    center: {lat: -6.2088, lng: 106.8456},
-    radiusMeters: 400,
-    notifyOnEnter: true,
-    notifyOnExit: true,
-    notifyOnAccuracyDrop: false,
-    createdByMemberId: 'system',
-    createdAt: now - 3600 * 1000 * 12,
-  };
 
   return {
     circleCode: normalized,
-    circleName: `Circle TrackFam (${normalized})`,
+    circleName: `Keluarga ${normalized}`,
     createdAt: now,
     members: [],
-    geofences: [homeZone],
+    geofences: [],
     notifications: [],
     consentRequests: [],
   };
 }
 
 export function getLocalCircle(code: string): CircleRoomState {
-  const normalized = (code || 'LK-2026').trim().toUpperCase();
+  const normalized = (code || 'TF-LOCAL').trim().toUpperCase();
   try {
     const raw = localStorage.getItem(`${STORAGE_PREFIX}${normalized}`);
     if (raw) {
       const parsed = JSON.parse(raw) as CircleRoomState;
+      const origMembersLen = (parsed.members || []).length;
+      const origGeofencesLen = (parsed.geofences || []).length;
       parsed.members = (parsed.members || []).filter(
-        (m) => !isDummyDemoMemberId(m.id)
+        (m) => !isDummyDemoMember(m)
       );
+      parsed.geofences = (parsed.geofences || []).filter(
+        (g) => !isDummyDemoGeofence(g)
+      );
+      if (
+        parsed.members.length !== origMembersLen ||
+        parsed.geofences.length !== origGeofencesLen
+      ) {
+        saveLocalCircle(parsed, true);
+      }
       return parsed;
     }
   } catch {
