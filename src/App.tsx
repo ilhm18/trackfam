@@ -66,10 +66,12 @@ import {
   seedInviterFromUrlIfPresent,
 } from './services/localCircleFallback.ts';
 import {
+  announceMemberToActiveChannel,
   connectToDeviceCodeInSupabase,
   fetchCircleFromSupabase,
   lookupCodeOwnerInSupabase,
   mergeMembersIntoCircle,
+  mergeRemoteCircleWithLocal,
   removeMemberFromSupabase,
   subscribeToSupabaseCircle,
   syncCircleToSupabase,
@@ -338,12 +340,32 @@ export default function App() {
   const [currentMemberId, setCurrentMemberId] = useState<string | null>(() =>
     localStorage.getItem('lacakkita_member_id')
   );
+  const currentMemberIdRef = useRef<string | null>(currentMemberId);
+  useEffect(() => {
+    currentMemberIdRef.current = currentMemberId;
+  }, [currentMemberId]);
+
   const [myProfileName, setMyProfileName] = useState<string>(
     () => localStorage.getItem('lacakkita_member_name') || 'Perangkat Saya'
   );
+  const myProfileNameRef = useRef<string>(myProfileName);
+  useEffect(() => {
+    myProfileNameRef.current = myProfileName;
+  }, [myProfileName]);
+
   const [myRoleLabel, setMyRoleLabel] = useState<string>(
     () => localStorage.getItem('lacakkita_member_role') || '🔥 Live'
   );
+  const myRoleLabelRef = useRef<string>(myRoleLabel);
+  useEffect(() => {
+    myRoleLabelRef.current = myRoleLabel;
+  }, [myRoleLabel]);
+
+  const myDeviceCodeRef = useRef<string>(myDeviceCode);
+  useEffect(() => {
+    myDeviceCodeRef.current = myDeviceCode;
+  }, [myDeviceCode]);
+
   const [myShareDuration, setMyShareDuration] = useState<ShareDuration>('always');
 
   // Server-Synchronized Circle State
@@ -602,7 +624,7 @@ export default function App() {
     circleStateRef.current = circleState;
   }, [circleState]);
 
-  // Connect to Real-Time Supabase + WebSocket Server + PostgreSQL Multi-User Sync (with automatic Static Fallback)
+  // Connect to Real-Time Supabase + WebSocket Server Multi-User Sync (with automatic Static Fallback)
   useEffect(() => {
     if (!circleCode.trim()) {
       setCircleState(null);
@@ -618,6 +640,24 @@ export default function App() {
     let isUnmounted = false;
     let isStaticFallbackMode = false;
 
+    const applyRemoteSnapshotSafely = (remoteCircle: CircleRoomState) => {
+      if (isUnmounted) return;
+      const myId = currentMemberIdRef.current;
+      const {circle: merged, selfMissingRemotely} = mergeRemoteCircleWithLocal(
+        remoteCircle,
+        circleStateRef.current,
+        myId
+      );
+      circleStateRef.current = merged;
+      saveLocalCircle(merged, true);
+      setCircleState(merged);
+
+      // If our own device hasn't landed in Supabase yet (e.g. concurrent poll right after joining), re-push immediately so peers see us!
+      if (selfMissingRemotely && myId) {
+        void syncCircleToSupabase(merged, myId, {skipCircleUpsert: true});
+      }
+    };
+
     const enableStaticFallback = async () => {
       if (isUnmounted) return;
       isStaticFallbackMode = true;
@@ -625,24 +665,29 @@ export default function App() {
       const localData = seedInviterFromUrlIfPresent(circleCode, urlParams);
       const supaData = await fetchCircleFromSupabase(circleCode);
       if (!isUnmounted && supaData) {
-        saveLocalCircle(supaData, true);
-        setCircleState(supaData);
+        applyRemoteSnapshotSafely(supaData);
         return;
       }
       if (!isUnmounted) {
-        setCircleState(localData);
+        setCircleState((prev) =>
+          prev && prev.circleCode === localData.circleCode
+            ? mergeMembersIntoCircle(prev, localData.members)
+            : localData
+        );
       }
     };
 
     // Subscribe to Supabase Realtime Channel (Broadcast + Presence + Postgres Changes)
+    // Uses refs so changing currentMemberId during join NEVER tears down & misses peer updates
     const unsubscribeSupabase = subscribeToSupabaseCircle(
       circleCode,
       () => ({
         circle: circleStateRef.current,
-        currentMemberId,
+        currentMemberId: currentMemberIdRef.current,
       }),
       (updatedFromSupabase) => {
         if (isUnmounted) return;
+        circleStateRef.current = updatedFromSupabase;
         saveLocalCircle(updatedFromSupabase, true);
         setCircleState(updatedFromSupabase);
       }
@@ -658,7 +703,7 @@ export default function App() {
           ev.data?.type === 'circle:updated' &&
           ev.data?.circle?.circleCode === circleCode
         ) {
-          setCircleState(ev.data.circle);
+          applyRemoteSnapshotSafely(ev.data.circle);
         }
       };
     }
@@ -667,9 +712,10 @@ export default function App() {
       if (isUnmounted) return;
       const supaCircle = await fetchCircleFromSupabase(circleCode);
       if (!isUnmounted && supaCircle) {
-        saveLocalCircle(supaCircle, true);
-        setCircleState(supaCircle);
-        if (isStaticFallbackMode) return;
+        setWsConnected(true);
+        applyRemoteSnapshotSafely(supaCircle);
+        // Supabase is authoritative when configured — never overwrite it with stale local server memory
+        return;
       }
       if (isStaticFallbackMode) return;
       fetch(`/api/circles/${encodeURIComponent(circleCode)}`)
@@ -679,7 +725,7 @@ export default function App() {
         })
         .then((data: CircleRoomState) => {
           if (!isUnmounted && data?.circleCode) {
-            setCircleState(data);
+            applyRemoteSnapshotSafely(data);
           } else {
             void enableStaticFallback();
           }
@@ -691,10 +737,10 @@ export default function App() {
 
     void fetchCircleFromDb();
 
-    // Poll circle state every 4 seconds so multi-device users always see each other
+    // Poll circle state every 3.5 seconds as a safety net alongside instant Realtime events
     pollTimer = setInterval(() => {
       void fetchCircleFromDb();
-    }, 4000);
+    }, 3500);
 
     const connect = () => {
       if (isUnmounted || isStaticFallbackMode) return;
@@ -715,7 +761,7 @@ export default function App() {
             JSON.stringify({
               type: 'circle:join',
               circleCode,
-              memberId: currentMemberId,
+              memberId: currentMemberIdRef.current,
             })
           );
         };
@@ -727,7 +773,9 @@ export default function App() {
               payload.type === 'circle:init' ||
               payload.type === 'circle:updated'
             ) {
-              setCircleState(payload.circle);
+              if (payload.circle) {
+                applyRemoteSnapshotSafely(payload.circle);
+              }
               if (
                 Array.isArray(payload.triggeredAlerts) &&
                 payload.triggeredAlerts.length > 0
@@ -764,7 +812,7 @@ export default function App() {
         bc.close();
       }
     };
-  }, [circleCode, currentMemberId, handleIncomingAlerts]);
+  }, [circleCode, handleIncomingAlerts]);
 
   const currentMember = useMemo(() => {
     if (!circleState || !currentMemberId) return null;
@@ -774,26 +822,60 @@ export default function App() {
   // Register or sync current device member profile in the active Circle
   const handleRegisterOrActivateMyDevice = useCallback(
     async (overrideCircleCode?: string) => {
-      const targetCircle = (overrideCircleCode || circleCodeRef.current || circleCode)
+      const targetCircle = (
+        overrideCircleCode ||
+        circleCodeRef.current ||
+        circleCode
+      )
         .trim()
         .toUpperCase();
       if (!targetCircle) {
         setShowJoinConsentModal(true);
         return null;
       }
-      const preferredMemberId = currentMemberId || getOrCreateDeviceMemberId();
-      const effectiveDeviceCode = myDeviceCode || targetCircle;
+      const preferredMemberId =
+        currentMemberIdRef.current ||
+        currentMemberId ||
+        getOrCreateDeviceMemberId();
+      const effectiveDeviceCode =
+        myDeviceCodeRef.current ||
+        myDeviceCode ||
+        `JOIN-${preferredMemberId.slice(-4).toUpperCase()}`;
       const payload = {
         id: preferredMemberId,
         deviceCode: effectiveDeviceCode,
-        name: myProfileName.trim() || 'Perangkat Saya',
-        roleLabel: myRoleLabel.trim() || '🔥 Live',
+        name: myProfileNameRef.current.trim() || 'Perangkat Saya',
+        roleLabel: myRoleLabelRef.current.trim() || '🔥 Live',
         avatarColor: '#0284c7',
         consentStatus: 'granted' as const,
         shareDuration: myShareDuration,
-        consentNote: myDeviceCode
-          ? `Perangkat aktif dengan Kode Unik ${myDeviceCode}.`
+        consentNote: myDeviceCodeRef.current
+          ? `Perangkat aktif dengan Kode Unik ${myDeviceCodeRef.current}.`
           : `Terintegrasi ke Kode ${targetCircle}.`,
+      };
+
+      const mergeAndSync = async (
+        member: TrackedMember,
+        incomingCircle: CircleRoomState
+      ) => {
+        const merged =
+          circleStateRef.current &&
+          circleStateRef.current.circleCode === targetCircle
+            ? mergeMembersIntoCircle(circleStateRef.current, [member])
+            : incomingCircle;
+        currentMemberIdRef.current = member.id;
+        circleStateRef.current = merged;
+        setCurrentMemberId(member.id);
+        localStorage.setItem('lacakkita_member_id', member.id);
+        localStorage.setItem('lacakkita_member_name', member.name);
+        localStorage.setItem('lacakkita_member_role', member.roleLabel);
+        saveLocalCircle(merged, true);
+        setCircleState(merged);
+        announceMemberToActiveChannel(targetCircle, member);
+        await syncCircleToSupabase(merged, member.id, {
+          skipCircleUpsert: true,
+        });
+        return member.id;
       };
 
       try {
@@ -808,34 +890,19 @@ export default function App() {
         if (!res.ok) throw new Error('Static mode');
         const data = await res.json();
         if (data.member) {
-          setCurrentMemberId(data.member.id);
-          localStorage.setItem('lacakkita_member_id', data.member.id);
-          localStorage.setItem('lacakkita_member_name', data.member.name);
-          localStorage.setItem('lacakkita_member_role', data.member.roleLabel);
-          setCircleState(data.circle);
-          void syncCircleToSupabase(data.circle, data.member.id);
-          return data.member.id as string;
+          return await mergeAndSync(data.member, data.circle);
         }
       } catch {
-        const localRes = localRegisterOrUpdateMember(targetCircle, payload);
-        setCurrentMemberId(localRes.member.id);
-        localStorage.setItem('lacakkita_member_id', localRes.member.id);
-        localStorage.setItem('lacakkita_member_name', localRes.member.name);
-        localStorage.setItem('lacakkita_member_role', localRes.member.roleLabel);
-        setCircleState(localRes.circle);
-        void syncCircleToSupabase(localRes.circle, localRes.member.id);
-        return localRes.member.id;
+        const localRes = localRegisterOrUpdateMember(
+          targetCircle,
+          payload,
+          true
+        );
+        return await mergeAndSync(localRes.member, localRes.circle);
       }
-      return currentMemberId;
+      return currentMemberIdRef.current;
     },
-    [
-      circleCode,
-      currentMemberId,
-      myDeviceCode,
-      myProfileName,
-      myRoleLabel,
-      myShareDuration,
-    ]
+    [circleCode, currentMemberId, myDeviceCode, myShareDuration]
   );
 
   // Connect & integrate this device into another device's family circle via Device Code or Link
@@ -954,7 +1021,8 @@ export default function App() {
         source: 'gps' | 'manual_pin';
       }
     ) => {
-      const isMyDevice = targetMemberId === currentMemberId;
+      const activeMemberId = currentMemberIdRef.current || currentMemberId;
+      const isMyDevice = targetMemberId === activeMemberId;
       const payloadCoords = {
         ...coords,
         batteryLevel:
@@ -971,7 +1039,10 @@ export default function App() {
               : undefined,
       };
 
-      const activeCircleCode = circleCodeRef.current || circleCode;
+      const activeCircleCode = (circleCodeRef.current || circleCode)
+        .trim()
+        .toUpperCase();
+      if (!activeCircleCode) return;
 
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(
@@ -983,6 +1054,45 @@ export default function App() {
           })
         );
       }
+
+      const fallbackProfile = isMyDevice
+        ? {
+            name: myProfileNameRef.current || 'Anggota Keluarga',
+            roleLabel: myRoleLabelRef.current || '🔥 Live',
+            deviceCode:
+              myDeviceCodeRef.current ||
+              `JOIN-${targetMemberId.slice(-4).toUpperCase()}`,
+          }
+        : undefined;
+
+      const applyAndBroadcastLocation = (
+        incomingCircle: CircleRoomState,
+        triggeredAlerts?: GpsAlertNotification[]
+      ) => {
+        const updatedMember = incomingCircle.members.find(
+          (m) => m.id === targetMemberId
+        );
+        const merged =
+          circleStateRef.current &&
+          circleStateRef.current.circleCode === activeCircleCode &&
+          updatedMember
+            ? mergeMembersIntoCircle(circleStateRef.current, [updatedMember])
+            : incomingCircle;
+
+        circleStateRef.current = merged;
+        saveLocalCircle(merged, true);
+        setCircleState(merged);
+        if (updatedMember) {
+          announceMemberToActiveChannel(activeCircleCode, updatedMember);
+        }
+        // Only upsert the single member row in trackfam_members so peers never overwrite each other's circle metadata
+        void syncCircleToSupabase(merged, targetMemberId, {
+          skipCircleUpsert: true,
+        });
+        if (triggeredAlerts && triggeredAlerts.length > 0) {
+          handleIncomingAlerts(triggeredAlerts);
+        }
+      };
 
       try {
         const res = await fetch(
@@ -996,23 +1106,17 @@ export default function App() {
         if (!res.ok) throw new Error('Static mode');
         const data = await res.json();
         if (data.circle) {
-          setCircleState(data.circle);
-          void syncCircleToSupabase(data.circle, targetMemberId);
-          if (data.triggeredAlerts?.length) {
-            handleIncomingAlerts(data.triggeredAlerts);
-          }
+          applyAndBroadcastLocation(data.circle, data.triggeredAlerts);
         }
       } catch {
         const localRes = localPushMemberLocation(
           activeCircleCode,
           targetMemberId,
-          payloadCoords
+          payloadCoords,
+          fallbackProfile,
+          true
         );
-        setCircleState(localRes.circle);
-        void syncCircleToSupabase(localRes.circle, targetMemberId);
-        if (localRes.triggeredAlerts.length) {
-          handleIncomingAlerts(localRes.triggeredAlerts);
-        }
+        applyAndBroadcastLocation(localRes.circle, localRes.triggeredAlerts);
       }
     },
     [circleCode, currentMemberId, handleIncomingAlerts]
@@ -1078,75 +1182,109 @@ export default function App() {
     }
 
     setGpsStatusMessage('Meminta izin sensor GPS presisi tinggi...');
-    let activeId = currentMemberId;
+    let activeId = currentMemberIdRef.current || currentMemberId;
     if (!activeId || !currentMember) {
       activeId = await handleRegisterOrActivateMyDevice();
     } else if (currentMember.consentStatus !== 'granted') {
-      await fetch(
-        `/api/circles/${encodeURIComponent(circleCode)}/members/${encodeURIComponent(activeId)}/consent`,
-        {
-          method: 'PATCH',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            consentStatus: 'granted',
-            shareDuration: myShareDuration,
-          }),
-        }
-      );
+      try {
+        const res = await fetch(
+          `/api/circles/${encodeURIComponent(circleCode)}/members/${encodeURIComponent(activeId)}/consent`,
+          {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              consentStatus: 'granted',
+              shareDuration: myShareDuration,
+            }),
+          }
+        );
+        if (!res.ok) throw new Error('Static mode');
+      } catch {
+        const updated = localUpdateConsent(
+          circleCode,
+          activeId,
+          'granted',
+          myShareDuration
+        );
+        circleStateRef.current = updated;
+        setCircleState(updated);
+        void syncCircleToSupabase(updated, activeId, {skipCircleUpsert: true});
+      }
     }
 
     if (!activeId) return;
 
     let firstFix = true;
-    const watchId = navigator.geolocation.watchPosition(
-      (pos) => {
-        const lat = pos.coords.latitude;
-        const lng = pos.coords.longitude;
-        const accuracyMeters = pos.coords.accuracy || 12;
-        const speedKmh =
-          typeof pos.coords.speed === 'number' && !Number.isNaN(pos.coords.speed)
-            ? Math.round(pos.coords.speed * 3.6 * 10) / 10
-            : null;
-        const heading =
-          typeof pos.coords.heading === 'number' &&
-          !Number.isNaN(pos.coords.heading)
-            ? pos.coords.heading
-            : null;
+    let fallbackUsed = false;
 
-        setIsGpsSharingActive(true);
-        setGpsStatusMessage(
-          `GPS Aktif · Akurasi ±${Math.round(accuracyMeters)}m`
-        );
+    const handlePosSuccess = (pos: GeolocationPosition) => {
+      const lat = pos.coords.latitude;
+      const lng = pos.coords.longitude;
+      const accuracyMeters = pos.coords.accuracy || 12;
+      const speedKmh =
+        typeof pos.coords.speed === 'number' && !Number.isNaN(pos.coords.speed)
+          ? Math.round(pos.coords.speed * 3.6 * 10) / 10
+          : null;
+      const heading =
+        typeof pos.coords.heading === 'number' &&
+        !Number.isNaN(pos.coords.heading)
+          ? pos.coords.heading
+          : null;
 
-        void pushLocationToServer(activeId!, {
-          lat,
-          lng,
-          accuracyMeters,
-          speedKmh,
-          heading,
-          source: 'gps',
-        });
+      setIsGpsSharingActive(true);
+      setGpsStatusMessage(
+        `GPS Aktif · Akurasi ±${Math.round(accuracyMeters)}m`
+      );
 
-        if (firstFix) {
-          firstFix = false;
-          setNewZoneCenter({lat, lng});
-          panMapTo({lat, lng}, 15);
-        }
-      },
-      (err) => {
-        setIsGpsSharingActive(false);
-        setGpsStatusMessage(
-          `Akses GPS gagal (${err.message}). Gunakan tombol Uji Posisi di Peta jika izin sensor diblokir browser.`
-        );
-      },
-      {
-        enableHighAccuracy: true,
-        maximumAge: 3000,
-        timeout: 12000,
+      void pushLocationToServer(activeId!, {
+        lat,
+        lng,
+        accuracyMeters,
+        speedKmh,
+        heading,
+        source: 'gps',
+      });
+
+      if (firstFix) {
+        firstFix = false;
+        setNewZoneCenter({lat, lng});
+        panMapTo({lat, lng}, 15);
       }
-    );
+    };
 
-    watchIdRef.current = watchId;
+    const startWatch = (highAccuracy: boolean) => {
+      const watchId = navigator.geolocation.watchPosition(
+        handlePosSuccess,
+        (err) => {
+          if (highAccuracy && !fallbackUsed && (err.code === 2 || err.code === 3)) {
+            fallbackUsed = true;
+            if (watchIdRef.current !== null) {
+              navigator.geolocation.clearWatch(watchIdRef.current);
+            }
+            setGpsStatusMessage('Mencari lokasi via Wi-Fi / jaringan seluler...');
+            startWatch(false);
+            return;
+          }
+          setIsGpsSharingActive(false);
+          setGpsStatusMessage(
+            `Akses GPS gagal (${err.message}). Gunakan tombol Uji Posisi di Peta jika izin sensor diblokir browser.`
+          );
+        },
+        {
+          enableHighAccuracy: highAccuracy,
+          maximumAge: highAccuracy ? 3000 : 15000,
+          timeout: highAccuracy ? 12000 : 20000,
+        }
+      );
+      watchIdRef.current = watchId;
+    };
+
+    navigator.geolocation.getCurrentPosition(
+      handlePosSuccess,
+      () => {},
+      {enableHighAccuracy: false, maximumAge: 30000, timeout: 6000}
+    );
+    startWatch(true);
   }, [
     isGpsSharingActive,
     currentMemberId,
@@ -1159,6 +1297,7 @@ export default function App() {
   ]);
 
   // Helper to start live hardware GPS for a specific registered memberId immediately
+  // Includes automatic Wi-Fi / cell fallback if high-accuracy GPS times out indoors
   const startGpsWatchForMember = useCallback(
     (activeId: string) => {
       if (!('geolocation' in navigator)) {
@@ -1173,58 +1312,82 @@ export default function App() {
 
       setGpsStatusMessage('Mengaktifkan sensor GPS presisi tinggi...');
       let firstFix = true;
+      let fallbackUsed = false;
 
-      const watchId = navigator.geolocation.watchPosition(
-        (pos) => {
-          const lat = pos.coords.latitude;
-          const lng = pos.coords.longitude;
-          const accuracyMeters = pos.coords.accuracy || 12;
-          const speedKmh =
-            typeof pos.coords.speed === 'number' &&
-            !Number.isNaN(pos.coords.speed)
-              ? Math.round(pos.coords.speed * 3.6 * 10) / 10
-              : null;
-          const heading =
-            typeof pos.coords.heading === 'number' &&
-            !Number.isNaN(pos.coords.heading)
-              ? pos.coords.heading
-              : null;
+      const handlePositionSuccess = (pos: GeolocationPosition) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        const accuracyMeters = pos.coords.accuracy || 12;
+        const speedKmh =
+          typeof pos.coords.speed === 'number' && !Number.isNaN(pos.coords.speed)
+            ? Math.round(pos.coords.speed * 3.6 * 10) / 10
+            : null;
+        const heading =
+          typeof pos.coords.heading === 'number' &&
+          !Number.isNaN(pos.coords.heading)
+            ? pos.coords.heading
+            : null;
 
-          setIsGpsSharingActive(true);
-          localStorage.setItem('lacakkita_auto_gps', 'true');
-          setGpsStatusMessage(
-            `GPS Aktif · Saling Berbagi Lokasi (±${Math.round(accuracyMeters)}m)`
-          );
+        setIsGpsSharingActive(true);
+        localStorage.setItem('lacakkita_auto_gps', 'true');
+        setGpsStatusMessage(
+          `GPS Aktif · Saling Berbagi Lokasi (±${Math.round(accuracyMeters)}m)`
+        );
 
-          void pushLocationToServer(activeId, {
-            lat,
-            lng,
-            accuracyMeters,
-            speedKmh,
-            heading,
-            source: 'gps',
-          });
+        void pushLocationToServer(activeId, {
+          lat,
+          lng,
+          accuracyMeters,
+          speedKmh,
+          heading,
+          source: 'gps',
+        });
 
-          if (firstFix) {
-            firstFix = false;
-            setNewZoneCenter({lat, lng});
-            panMapTo({lat, lng}, 15);
-          }
-        },
-        (err) => {
-          setIsGpsSharingActive(false);
-          setGpsStatusMessage(
-            `Izin GPS browser belum aktif (${err.message}). Mohon izinkan akses lokasi pada popup browser atau gunakan tombol Uji Titik GPS di kartu nama Anda.`
-          );
-        },
-        {
-          enableHighAccuracy: true,
-          maximumAge: 3000,
-          timeout: 15000,
+        if (firstFix) {
+          firstFix = false;
+          setNewZoneCenter({lat, lng});
+          panMapTo({lat, lng}, 15);
         }
+      };
+
+      const startWatch = (highAccuracy: boolean) => {
+        const watchId = navigator.geolocation.watchPosition(
+          handlePositionSuccess,
+          (err) => {
+            // If high-accuracy GPS timed out or is unavailable indoors, seamlessly fall back to network/Wi-Fi location
+            if (highAccuracy && !fallbackUsed && (err.code === 2 || err.code === 3)) {
+              fallbackUsed = true;
+              if (watchIdRef.current !== null) {
+                navigator.geolocation.clearWatch(watchIdRef.current);
+              }
+              setGpsStatusMessage('Mencari lokasi via Wi-Fi / jaringan seluler...');
+              startWatch(false);
+              return;
+            }
+            setIsGpsSharingActive(false);
+            setGpsStatusMessage(
+              `Izin GPS browser belum aktif (${err.message}). Mohon izinkan akses lokasi pada popup browser atau gunakan tombol Uji Titik GPS di kartu nama Anda.`
+            );
+          },
+          {
+            enableHighAccuracy: highAccuracy,
+            maximumAge: highAccuracy ? 3000 : 15000,
+            timeout: highAccuracy ? 12000 : 20000,
+          }
+        );
+        watchIdRef.current = watchId;
+      };
+
+      // Also request a fast one-shot position so peers (like User 1) see User 2 immediately on join
+      navigator.geolocation.getCurrentPosition(
+        handlePositionSuccess,
+        () => {
+          // Watch loop below handles fallback and error UI
+        },
+        {enableHighAccuracy: false, maximumAge: 30000, timeout: 6000}
       );
 
-      watchIdRef.current = watchId;
+      startWatch(true);
     },
     [pushLocationToServer, panMapTo]
   );
@@ -1300,9 +1463,14 @@ export default function App() {
       localStorage.setItem('trackfam_device_code', createdCode);
     }
 
+    const uniqueDeviceCodeForRow =
+      onboardingMode === 'create'
+        ? activeOwnCode || targetCircle
+        : activeOwnCode || `JOIN-${preferredId.slice(-4).toUpperCase()}`;
+
     const payload = {
       id: preferredId,
-      deviceCode: activeOwnCode || targetCircle,
+      deviceCode: uniqueDeviceCodeForRow,
       name: finalName,
       roleLabel: joinRole.trim() || '🔥 Live',
       consentStatus: 'granted' as const,
@@ -1332,7 +1500,7 @@ export default function App() {
         memberObj = data.member;
         updatedCircle = data.circle;
       } catch {
-        const localRes = localRegisterOrUpdateMember(targetCircle, payload);
+        const localRes = localRegisterOrUpdateMember(targetCircle, payload, true);
         memberObj = localRes.member;
         updatedCircle = localRes.circle;
       }
@@ -1345,8 +1513,18 @@ export default function App() {
             ? mergeMembersIntoCircle(preloadedRemoteCircle, updatedCircle.members)
             : updatedCircle;
 
-        // Synchronously update ref before starting GPS watch so coordinates stream straight to targetCircle
+        // Synchronously update refs before syncing & starting GPS watch so coordinates stream straight to targetCircle
         circleCodeRef.current = targetCircle;
+        currentMemberIdRef.current = newMemberId;
+        myProfileNameRef.current = memberObj.name;
+        myRoleLabelRef.current = memberObj.roleLabel;
+        if (onboardingMode === 'create' && activeOwnCode) {
+          myDeviceCodeRef.current = activeOwnCode;
+        }
+        if (finalMergedCircle) {
+          circleStateRef.current = finalMergedCircle;
+        }
+
         setCircleCode(targetCircle);
         setConnectCodeInput('');
         setCurrentMemberId(newMemberId);
@@ -1369,7 +1547,10 @@ export default function App() {
               onboardingMode === 'create' ? targetCircle : undefined,
             ownerName: onboardingMode === 'create' ? finalName : undefined,
             joinedViaCode,
+            // When joining an existing owner's circle, don't overwrite the owner's trackfam_circles row — only upsert our member row!
+            skipCircleUpsert: onboardingMode === 'join',
           });
+          announceMemberToActiveChannel(targetCircle, memberObj);
         }
         setSelectedMemberId(newMemberId);
         setShowJoinConsentModal(false);
@@ -1926,375 +2107,273 @@ export default function App() {
     }
   };
 
-  return (
-    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Tier 1 & Tier 2 Google Maps Platform Demo Key Quota Banner */}
-      {gmpQuotaExceeded && (
-        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
-          <span>
-            Google Maps Platform quota reached. If you are the app owner, visit{' '}
-            <a
-              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline font-semibold text-amber-950 hover:text-amber-800"
-            >
-              maps developer site
-            </a>{' '}
-            for instructions to update your account.
-          </span>
-        </div>
-      )}
-
-      {/* Strict 3-Zone Top Bar Contract — TrackFam Clean Header */}
-      <header className="flex items-center justify-between gap-8 px-6 py-3.5 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800 shrink-0">
-        {/* Zone 1: Single text element wordmark */}
-        <a
-          href="#keluarga"
-          onClick={(e) => {
-            e.preventDefault();
-            setActiveSection('map');
-          }}
-          className="text-xl font-extrabold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
-        >
-          TrackFam
-        </a>
-
-        {/* Zone 2: 4 clean single-line text navigation links */}
-        <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-500 dark:text-slate-400">
-          <a
-            href="#keluarga"
-            onClick={(e) => {
-              e.preventDefault();
-              setActiveSection('map');
-            }}
-            className={`hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 ${
-              activeSection === 'map'
-                ? 'text-sky-600 dark:text-sky-400 font-semibold underline underline-offset-8 decoration-sky-500 decoration-2'
-                : ''
-            }`}
-          >
-            Keluarga ({activeGrantedCount})
-          </a>
-          <a
-            href="#izin"
-            onClick={(e) => {
-              e.preventDefault();
-              setActiveSection('consent');
-            }}
-            className={`hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 ${
-              activeSection === 'consent'
-                ? 'text-sky-600 dark:text-sky-400 font-semibold underline underline-offset-8 decoration-sky-500 decoration-2'
-                : ''
-            }`}
-          >
-            Izin Akses
-            {pendingRequestCount > 0 ? ` (${pendingRequestCount})` : ''}
-          </a>
-          <a
-            href="#zona"
-            onClick={(e) => {
-              e.preventDefault();
-              setActiveSection('geofence');
-            }}
-            className={`hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 ${
-              activeSection === 'geofence'
-                ? 'text-sky-600 dark:text-sky-400 font-semibold underline underline-offset-8 decoration-sky-500 decoration-2'
-                : ''
-            }`}
-          >
-            Zona Aman ({geofences.length})
-          </a>
-          <a
-            href="#aktivitas"
-            onClick={(e) => {
-              e.preventDefault();
-              setActiveSection('alerts');
-            }}
-            className={`hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 ${
-              activeSection === 'alerts'
-                ? 'text-sky-600 dark:text-sky-400 font-semibold underline underline-offset-8 decoration-sky-500 decoration-2'
-                : ''
-            }`}
-          >
-            Notifikasi ({notifications.length})
-          </a>
-        </nav>
-
-        {/* Zone 3: 1 primary action */}
-        <div className="flex items-center gap-3 shrink-0">
-          <button
-            type="button"
-            onClick={handleOpenGeneralShareModal}
-            className="px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-500 rounded-lg shadow-xs transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
-          >
-            <Share2 className="w-3.5 h-3.5" />
-            <span>Undang Keluarga</span>
-          </button>
-        </div>
-      </header>
-
-      {/* Calm, Minimal Workspace Sub-Bar */}
-      <div className="px-6 py-2 bg-slate-50/90 dark:bg-slate-900/50 border-b border-slate-200/80 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex flex-wrap items-center gap-2.5">
-          {/* Mobile Section Switcher */}
-          <div className="flex md:hidden items-center gap-1 bg-slate-200/70 dark:bg-slate-800 p-1 rounded-lg">
-            {(
-              [
-                ['map', 'Keluarga'],
-                ['consent', 'Izin'],
-                ['geofence', 'Zona'],
-                ['alerts', 'Notifikasi'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setActiveSection(key)}
-                className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
-                  activeSection === key
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+  // Dedicated, Clean Full-Screen Start Page on First Open (before any code is created or joined)
+  if (!activeShareCode) {
+    return (
+      <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+        <header className="flex items-center justify-between px-6 py-4 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <span className="text-xl font-extrabold tracking-tight text-slate-900 dark:text-white">
+              TrackFam
+            </span>
           </div>
-
-          {/* Per-Device Unique Code & Family Integration Bar */}
-          <div className="flex flex-wrap items-center gap-2">
-            {activeShareCode ? (
-              <div className="flex items-center gap-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-2.5 py-1 rounded-md">
-                <span className="text-slate-500 dark:text-slate-400">
-                  {myDeviceCode && circleCode === myDeviceCode
-                    ? 'Kode Unik Saya:'
-                    : 'Terhubung ke Kode:'}
-                </span>
-                <span className="font-mono tabular-nums font-bold text-sky-600 dark:text-sky-400">
-                  {activeShareCode}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleCopyMyDeviceCode(activeShareCode)}
-                  className="ml-1 text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 transition-colors"
-                  title="Salin Kode Unik"
-                >
-                  {copiedDeviceCode ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-500" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPendingNewCode('');
-                    setOnboardingMode('create');
-                    setShowJoinConsentModal(true);
-                  }}
-                  className="ml-1 pl-1.5 border-l border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-500 hover:text-sky-600 dark:hover:text-sky-400 transition-colors"
-                  title="Buat kode unik baru"
-                >
-                  Buat Baru
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setPendingNewCode('');
-                  setOnboardingMode('create');
-                  setShowJoinConsentModal(true);
-                }}
-                className="px-2.5 py-1 bg-sky-600 hover:bg-sky-500 text-white rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Buat Kode / Gabung Kode</span>
-              </button>
-            )}
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (connectCodeInput.trim()) {
-                  void handleConnectToFamilyCode(connectCodeInput);
-                }
-              }}
-              className="flex items-center gap-1.5"
-            >
-              <input
-                type="text"
-                value={connectCodeInput}
-                onChange={(e) =>
-                  setConnectCodeInput(extractConnectCode(e.target.value))
-                }
-                placeholder="Kode / tempel link..."
-                className="w-40 px-2.5 py-1 font-mono tabular-nums text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md text-slate-800 dark:text-slate-100 placeholder:font-sans placeholder:text-slate-400"
-                aria-label="Masukkan Kode Perangkat atau Link Undangan Keluarga"
-              />
-              <button
-                type="submit"
-                disabled={isConnectingCode || !connectCodeInput.trim()}
-                className="px-2.5 py-1 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
-              >
-                {isConnectingCode ? 'Menghubungkan...' : 'Gabung'}
-              </button>
-            </form>
-
-            {myDeviceCode && circleCode && circleCode !== myDeviceCode && (
-              <div className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200/80 dark:border-emerald-800/60 px-2 py-1 rounded-md">
-                <span className="font-medium">
-                  Kode Saya: <strong className="font-mono">{myDeviceCode}</strong>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void handleConnectToFamilyCode(myDeviceCode);
-                  }}
-                  className="text-[10px] underline hover:text-rose-600 ml-1"
-                  title="Kembali ke kode unik saya sendiri"
-                >
-                  Kembali
-                </button>
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={handleCopyCircleLink}
-              className="px-2.5 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md text-slate-700 dark:text-slate-300 flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
-              title="Salin link integrasi perangkat"
-            >
-              {copiedCode ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                  <span>Link Tersalin</span>
-                </>
-              ) : (
-                <>
-                  <Link2 className="w-3.5 h-3.5 text-sky-500" />
-                  <span>Salin Link</span>
-                </>
-              )}
-            </button>
-          </div>
-
-          <span className="hidden sm:inline text-slate-300 dark:text-slate-700" aria-hidden="true">
-            ·
-          </span>
-          <span className="hidden sm:inline text-slate-500 dark:text-slate-400">
-            {wsConnected ? 'Live GPS Terhubung' : 'Menyambungkan...'}
-          </span>
-        </div>
-
-        {/* Simple Right Controls (Zenly No-Login Nickname Pill) */}
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setShowJoinConsentModal(true)}
-            className="px-2.5 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md text-slate-700 dark:text-slate-200 font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-            title="Ubah nama panggilan & mood Zenly tanpa login"
-          >
-            <span className="w-2 h-2 rounded-full bg-emerald-500" />
-            <span className="truncate max-w-[120px]">{myProfileName}</span>
-            <span className="text-[10px] text-slate-400">({myRoleLabel})</span>
-          </button>
-
-          {browserNotifPermission !== 'granted' && (
-            <button
-              type="button"
-              onClick={() => void handleEnableBrowserNotifications()}
-              className="px-2.5 py-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md text-slate-600 dark:text-slate-300 flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
-            >
-              <BellRing className="w-3.5 h-3.5 text-amber-500" />
-              <span className="hidden sm:inline">Notifikasi</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setSoundAlertsEnabled((prev) => !prev)}
-            className="p-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md text-slate-600 dark:text-slate-300 transition-colors"
-            title={
-              soundAlertsEnabled
-                ? 'Suara notifikasi aktif'
-                : 'Suara notifikasi dibisukan'
-            }
-            aria-label="Toggle suara notifikasi"
-          >
-            {soundAlertsEnabled ? (
-              <Volume2 className="w-3.5 h-3.5 text-sky-500" />
-            ) : (
-              <VolumeX className="w-3.5 h-3.5 text-slate-400" />
-            )}
-          </button>
-
           <button
             type="button"
             onClick={() => setIsDark((prev) => !prev)}
-            className="p-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md text-slate-600 dark:text-slate-300 transition-colors"
+            className="p-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg text-slate-600 dark:text-slate-300 transition-colors"
             title={isDark ? 'Mode Terang' : 'Mode Gelap'}
             aria-label="Toggle tema terang atau gelap"
           >
             {isDark ? (
-              <Sun className="w-3.5 h-3.5 text-amber-400" />
+              <Sun className="w-4 h-4 text-amber-400" />
             ) : (
-              <Moon className="w-3.5 h-3.5 text-slate-600" />
+              <Moon className="w-4 h-4 text-slate-600" />
             )}
           </button>
-        </div>
-      </div>
+        </header>
 
-      {/* Live Geofence / SOS Alert Toast */}
-      {liveToast && (
-        <div className="mx-6 mt-3 px-4 py-3 bg-white dark:bg-slate-900 border border-sky-500/50 rounded-lg shadow-lg flex items-center justify-between gap-4">
-          <div className="flex items-start gap-3 text-xs">
-            <Bell className="w-4 h-4 text-sky-500 shrink-0 mt-0.5" />
-            <div>
-              <div className="font-semibold text-slate-900 dark:text-white">
-                {liveToast.title}
+        <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xl space-y-5">
+            <div className="space-y-1.5 text-center">
+              <div className="w-11 h-11 mx-auto rounded-2xl bg-sky-500/10 border border-sky-500/20 flex items-center justify-center text-sky-600 dark:text-sky-400">
+                <MapPin className="w-5 h-5" />
               </div>
-              <div className="text-slate-600 dark:text-slate-300 mt-0.5">
-                {liveToast.message}
-              </div>
+              <h1 className="text-xl font-extrabold tracking-tight text-slate-900 dark:text-white">
+                Peta Lokasi Keluarga Real-Time
+              </h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                Tanpa login. Buat kode unik baru untuk dibagikan, atau gabung ke
+                kode milik keluarga/teman agar langsung saling melihat di peta.
+              </p>
             </div>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {liveToast.lat !== null && liveToast.lng !== null && (
+
+            {/* 2 Clear Mode Choices */}
+            <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 rounded-xl">
               <button
                 type="button"
-                onClick={() => {
-                  panMapTo({lat: liveToast.lat!, lng: liveToast.lng!}, 16);
-                  setActiveSection('map');
-                  setLiveToast(null);
-                }}
-                className="px-2.5 py-1 text-xs font-medium bg-sky-600 text-white rounded hover:bg-sky-500 whitespace-nowrap shrink-0"
+                onClick={() => setOnboardingMode('create')}
+                className={`py-2.5 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
+                  onboardingMode === 'create'
+                    ? 'bg-white dark:bg-slate-800 text-sky-600 dark:text-sky-400 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
               >
-                Lihat di Peta
+                <Plus className="w-3.5 h-3.5" />
+                <span>Buat Kode Baru</span>
               </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setLiveToast(null)}
-              className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-              aria-label="Tutup peringatan"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      )}
+              <button
+                type="button"
+                onClick={() => setOnboardingMode('join')}
+                className={`py-2.5 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
+                  onboardingMode === 'join'
+                    ? 'bg-white dark:bg-slate-800 text-emerald-600 dark:text-emerald-400 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>Gabung Kode / Link</span>
+              </button>
+            </div>
 
-      {/* Main Split Workspace (Left Command Panel + Right Live Google Maps Viewport) */}
-      <APIProvider
-        apiKey={GOOGLE_MAPS_API_KEY}
-        language="id"
-        region="ID"
-      >
-        <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-[calc(100vh-116px)]">
-          {/* Left Command & Control Sidebar (Clean, Spacious TrackFam Panel) */}
-          <aside className="lg:col-span-5 xl:col-span-4 border-r border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col max-h-[calc(100vh-110px)] overflow-y-auto">
+            <form
+              onSubmit={(e) => void handleConfirmJoinAndActivateGps(e)}
+              className="space-y-4 text-xs"
+            >
+              {onboardingMode === 'create' ? (
+                <div className="p-4 bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/80 dark:border-sky-800/50 rounded-xl space-y-2.5">
+                  {pendingNewCode ? (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-sky-800 dark:text-sky-300">
+                          Kode Unik Baru Siap Dipakai
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPendingNewCode(generateFreshDeviceCode())
+                          }
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          Acak Ulang
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-800/70 rounded-lg px-3.5 py-2.5">
+                        <span className="font-mono text-xl font-extrabold tracking-widest text-sky-600 dark:text-sky-400">
+                          {pendingNewCode}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyMyDeviceCode(pendingNewCode)}
+                          className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                        >
+                          {copiedDeviceCode ? (
+                            <>
+                              <Check className="w-3 h-3 text-emerald-500" />
+                              <span>Tersalin</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              <span>Salin</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                        Bagikan kode ini ke keluarga/teman agar mereka bisa
+                        bergabung ke peta Anda.
+                      </p>
+                    </>
+                  ) : (
+                    <div className="space-y-2.5 text-center py-1">
+                      <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                        Belum ada kode unik di perangkat ini
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Buat kode unik dulu, lalu bagikan kode atau link ke user
+                        lain agar saling terintegrasi.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingNewCode(generateFreshDeviceCode())
+                        }
+                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Generate Kode Unik</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="p-4 bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-800/50 rounded-xl space-y-2.5">
+                  <label className="font-semibold text-emerald-800 dark:text-emerald-300 block">
+                    Masukkan Kode Unik atau Tempel Link Undangan
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={connectCodeInput}
+                    onChange={(e) =>
+                      setConnectCodeInput(extractConnectCode(e.target.value))
+                    }
+                    placeholder="Contoh: TF-4K9M atau tempel link..."
+                    className="w-full px-3 py-2.5 font-mono text-sm font-bold bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 rounded-lg text-emerald-700 dark:text-emerald-300 placeholder:font-sans placeholder:font-normal placeholder:text-xs placeholder:text-slate-400"
+                  />
+                  {isCheckingOwnerCode ? (
+                    <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-500" />
+                      <span>Mencari pemilik kode...</span>
+                    </div>
+                  ) : codeOwnerPreview?.found ? (
+                    <div className="p-2.5 bg-white dark:bg-slate-900 border border-emerald-300/80 dark:border-emerald-700/60 rounded-lg space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 flex items-center gap-1">
+                          <Check className="w-3.5 h-3.5" />
+                          Pemilik Kode Ditemukan!
+                        </span>
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 font-bold">
+                          {codeOwnerPreview.resolvedCircleCode}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-700 dark:text-slate-300">
+                        Pemilik:{' '}
+                        <strong>
+                          {codeOwnerPreview.ownerName || 'Anggota TrackFam'}
+                        </strong>
+                        {codeOwnerPreview.memberCount > 0 && (
+                          <> · {codeOwnerPreview.memberCount} perangkat aktif</>
+                        )}
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Langsung terintegrasi dengan pemilik kode sehingga kalian
+                      bisa saling melihat lokasi walau di beda HP.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <label className="font-semibold text-slate-700 dark:text-slate-300 block">
+                  Nama Panggilanmu di Peta
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={joinName}
+                  onChange={(e) => setJoinName(e.target.value)}
+                  placeholder="Contoh: Ilham, Rizky, Ibu, Ayah"
+                  className="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 font-medium"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="font-semibold text-slate-700 dark:text-slate-300 block">
+                  Status Saat Ini
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    '🔥 Live',
+                    '🏠 Di Rumah',
+                    '🛵 OTW',
+                    '☕ Nongkrong',
+                    '💼 Kerja',
+                    '🎓 Kampus',
+                  ].map((role) => (
+                    <button
+                      key={role}
+                      type="button"
+                      onClick={() => setJoinRole(role)}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                        joinRole === role
+                          ? 'bg-sky-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {role}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={
+                  isJoiningSubmitting ||
+                  (onboardingMode === 'join' && !connectCodeInput.trim())
+                }
+                className={`w-full py-3 px-4 disabled:opacity-60 text-white font-bold rounded-xl flex items-center justify-center gap-2 shadow-md transition-colors ${
+                  onboardingMode === 'create'
+                    ? 'bg-sky-600 hover:bg-sky-500'
+                    : 'bg-emerald-600 hover:bg-emerald-500'
+                }`}
+              >
+                <Radio className="w-4 h-4" />
+                <span>
+                  {isJoiningSubmitting
+                    ? 'Menghubungkan...'
+                    : onboardingMode === 'create'
+                      ? pendingNewCode
+                        ? `Aktifkan Kode ${pendingNewCode} & Masuk Peta`
+                        : 'Buat Kode Unik & Masuk Peta'
+                      : 'Gabung & Masuk Peta Sekarang'}
+                </span>
+              </button>
+            </form>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  const workspaceMainContent = (
+    <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-[calc(100vh-58px)]">
+      {/* Left Command & Control Sidebar (Bottom on Mobile so Map is First!) */}
+      <aside className="order-2 lg:order-1 lg:col-span-5 xl:col-span-4 border-t lg:border-t-0 lg:border-r border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col lg:max-h-[calc(100vh-58px)] lg:overflow-y-auto">
             {/* Simplified My Device Status Card */}
             <div className="p-4 border-b border-slate-100 dark:border-slate-800/80">
               {(() => {
@@ -3478,7 +3557,19 @@ export default function App() {
               <span>TrackFam · Pelacakan keluarga berbasis izin</span>
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
+                  const supa = await fetchCircleFromSupabase(circleCode);
+                  if (supa) {
+                    const {circle: merged} = mergeRemoteCircleWithLocal(
+                      supa,
+                      circleStateRef.current,
+                      currentMemberIdRef.current
+                    );
+                    circleStateRef.current = merged;
+                    saveLocalCircle(merged, true);
+                    setCircleState(merged);
+                    return;
+                  }
                   fetch(`/api/circles/${encodeURIComponent(circleCode)}`)
                     .then((r) => {
                       if (!r.ok) throw new Error('Static mode');
@@ -3497,8 +3588,8 @@ export default function App() {
             </footer>
           </aside>
 
-          {/* Right Interactive Google Maps Viewport (7–8 cols on Desktop) */}
-          <section className="lg:col-span-7 xl:col-span-8 relative min-h-[500px] lg:min-h-full">
+          {/* Right Interactive Live Map Viewport (Top on Mobile, Right 7–8 cols on Desktop) */}
+          <section className="order-1 lg:order-2 lg:col-span-7 xl:col-span-8 relative h-[48vh] min-h-[340px] lg:h-auto lg:min-h-full">
             <LiveGpsMap
               members={members}
               currentMemberId={currentMemberId}
@@ -3537,7 +3628,234 @@ export default function App() {
             />
           </section>
         </main>
-      </APIProvider>
+  );
+
+  return (
+    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      {/* Tier 1 & Tier 2 Google Maps Platform Demo Key Quota Banner (only when a GMP key is active) */}
+      {Boolean(GOOGLE_MAPS_API_KEY) && gmpQuotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
+
+      {/* Single Clean Top Header */}
+      <header className="flex items-center justify-between gap-3 px-4 sm:px-6 py-3 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800 shrink-0">
+        {/* Left: Wordmark + Active Code Badge */}
+        <div className="flex items-center gap-3 min-w-0">
+          <a
+            href="#keluarga"
+            onClick={(e) => {
+              e.preventDefault();
+              setActiveSection('map');
+            }}
+            className="text-lg sm:text-xl font-extrabold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
+          >
+            TrackFam
+          </a>
+
+          <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-800/90 border border-slate-200/80 dark:border-slate-700 px-2.5 py-1 rounded-lg text-xs">
+            <span className="hidden sm:inline text-slate-500 dark:text-slate-400">
+              Kode:
+            </span>
+            <span className="font-mono font-bold text-sky-600 dark:text-sky-400">
+              {activeShareCode}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleCopyMyDeviceCode(activeShareCode)}
+              className="text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 transition-colors"
+              title="Salin Kode Unik"
+            >
+              {copiedDeviceCode ? (
+                <Check className="w-3.5 h-3.5 text-emerald-500" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPendingNewCode('');
+                setOnboardingMode('join');
+                setShowJoinConsentModal(true);
+              }}
+              className="ml-0.5 pl-1.5 border-l border-slate-300 dark:border-slate-600 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-sky-600 dark:hover:text-sky-400 whitespace-nowrap"
+              title="Buat kode baru atau gabung kode lain"
+            >
+              Ganti / Gabung
+            </button>
+          </div>
+        </div>
+
+        {/* Center: 3 Clean Navigation Tabs */}
+        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-500 dark:text-slate-400">
+          <button
+            type="button"
+            onClick={() => setActiveSection('map')}
+            className={`hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+              activeSection === 'map'
+                ? 'text-sky-600 dark:text-sky-400 font-semibold underline underline-offset-8 decoration-sky-500 decoration-2'
+                : ''
+            }`}
+          >
+            Keluarga ({activeGrantedCount})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('geofence')}
+            className={`hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+              activeSection === 'geofence'
+                ? 'text-sky-600 dark:text-sky-400 font-semibold underline underline-offset-8 decoration-sky-500 decoration-2'
+                : ''
+            }`}
+          >
+            Zona Aman ({geofences.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('alerts')}
+            className={`hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+              activeSection === 'alerts'
+                ? 'text-sky-600 dark:text-sky-400 font-semibold underline underline-offset-8 decoration-sky-500 decoration-2'
+                : ''
+            }`}
+          >
+            Notifikasi ({notifications.length})
+          </button>
+        </nav>
+
+        {/* Right: Primary Share Action + Compact Utilities */}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={handleOpenGeneralShareModal}
+            className="px-3.5 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-500 rounded-lg shadow-xs transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
+          >
+            <Share2 className="w-3.5 h-3.5" />
+            <span>Bagikan Kode</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSoundAlertsEnabled((prev) => !prev)}
+            className="hidden sm:inline-flex p-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg text-slate-600 dark:text-slate-300 transition-colors"
+            title={
+              soundAlertsEnabled
+                ? 'Suara notifikasi aktif'
+                : 'Suara notifikasi dibisukan'
+            }
+            aria-label="Toggle suara notifikasi"
+          >
+            {soundAlertsEnabled ? (
+              <Volume2 className="w-3.5 h-3.5 text-sky-500" />
+            ) : (
+              <VolumeX className="w-3.5 h-3.5 text-slate-400" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsDark((prev) => !prev)}
+            className="p-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg text-slate-600 dark:text-slate-300 transition-colors"
+            title={isDark ? 'Mode Terang' : 'Mode Gelap'}
+            aria-label="Toggle tema terang atau gelap"
+          >
+            {isDark ? (
+              <Sun className="w-3.5 h-3.5 text-amber-400" />
+            ) : (
+              <Moon className="w-3.5 h-3.5 text-slate-600" />
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Compact Mobile Tab Strip */}
+      <div className="flex md:hidden items-center justify-center gap-1 px-4 py-2 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800 text-xs">
+        {(
+          [
+            ['map', `Keluarga (${activeGrantedCount})`],
+            ['geofence', `Zona (${geofences.length})`],
+            ['alerts', `Notifikasi (${notifications.length})`],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setActiveSection(key)}
+            className={`flex-1 py-1.5 px-2.5 rounded-lg font-semibold transition-colors ${
+              activeSection === key
+                ? 'bg-sky-600 text-white'
+                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {/* Live Alert Toast */}
+      {liveToast && (
+        <div className="mx-4 sm:mx-6 mt-3 px-4 py-3 bg-white dark:bg-slate-900 border border-sky-500/50 rounded-xl shadow-lg flex items-center justify-between gap-4">
+          <div className="flex items-start gap-3 text-xs">
+            <Bell className="w-4 h-4 text-sky-500 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-semibold text-slate-900 dark:text-white">
+                {liveToast.title}
+              </div>
+              <div className="text-slate-600 dark:text-slate-300 mt-0.5">
+                {liveToast.message}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {liveToast.lat !== null && liveToast.lng !== null && (
+              <button
+                type="button"
+                onClick={() => {
+                  panMapTo({lat: liveToast.lat!, lng: liveToast.lng!}, 16);
+                  setActiveSection('map');
+                  setLiveToast(null);
+                }}
+                className="px-2.5 py-1 text-xs font-medium bg-sky-600 text-white rounded hover:bg-sky-500 whitespace-nowrap shrink-0"
+              >
+                Lihat di Peta
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setLiveToast(null)}
+              className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              aria-label="Tutup peringatan"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {GOOGLE_MAPS_API_KEY ? (
+        <APIProvider
+          apiKey={GOOGLE_MAPS_API_KEY}
+          language="id"
+          region="ID"
+        >
+          {workspaceMainContent}
+        </APIProvider>
+      ) : (
+        workspaceMainContent
+      )}
 
       {/* Modal Permintaan Izin Lokasi Baru (Consent Request Modal) */}
       {showInviteModal && (

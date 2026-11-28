@@ -223,7 +223,8 @@ export function localRegisterOrUpdateMember(
     shareDuration?: ShareDuration;
     consentNote?: string;
     requestId?: string;
-  }
+  },
+  skipSupabaseSync = false
 ): {member: TrackedMember; circle: CircleRoomState} {
   const circle = getLocalCircle(code);
   const now = Date.now();
@@ -261,7 +262,7 @@ export function localRegisterOrUpdateMember(
   if (!member) {
     member = {
       id: memberId,
-      deviceCode: payload.deviceCode || circle.circleCode,
+      deviceCode: payload.deviceCode || memberId.toUpperCase(),
       circleCode: circle.circleCode,
       name: payload.name.trim(),
       roleLabel: payload.roleLabel || '🔥 Live',
@@ -292,7 +293,7 @@ export function localRegisterOrUpdateMember(
     member.lastSeenAt = now;
   }
 
-  saveLocalCircle(circle);
+  saveLocalCircle(circle, skipSupabaseSync);
   return {member, circle};
 }
 
@@ -308,16 +309,57 @@ export function localPushMemberLocation(
     batteryLevel?: number;
     isCharging?: boolean;
     source: 'gps' | 'manual_pin';
-  }
+  },
+  fallbackProfile?: {
+    name?: string;
+    roleLabel?: string;
+    deviceCode?: string;
+  },
+  skipSupabaseSync = false
 ): {circle: CircleRoomState; triggeredAlerts: GpsAlertNotification[]} {
   const circle = getLocalCircle(code);
-  const member = circle.members.find((m) => m.id === memberId);
+  let member = circle.members.find((m) => m.id === memberId);
   const triggeredAlerts: GpsAlertNotification[] = [];
+  const now = Date.now();
+
+  // Self-heal if member was temporarily missing from local cache during a join/poll race
+  if (!member && fallbackProfile) {
+    const palette = [
+      '#0284c7',
+      '#10b981',
+      '#f59e0b',
+      '#ec4899',
+      '#8b5cf6',
+      '#06b6d4',
+      '#f97316',
+    ];
+    member = {
+      id: memberId,
+      deviceCode:
+        fallbackProfile.deviceCode ||
+        `JOIN-${memberId.slice(-4).toUpperCase()}`,
+      circleCode: circle.circleCode,
+      name: (fallbackProfile.name || 'Anggota Keluarga').trim(),
+      roleLabel: (fallbackProfile.roleLabel || '🔥 Live').trim(),
+      avatarColor: palette[circle.members.length % palette.length] || '#10b981',
+      consentStatus: 'granted',
+      shareDuration: 'always',
+      consentGrantedAt: now,
+      consentExpiresAt: null,
+      consentNote: 'Tersinkronisasi otomatis melalui GPS perangkat.',
+      isOnline: true,
+      lastSeenAt: now,
+      currentLocation: null,
+      locationHistory: [],
+      insideGeofenceIds: [],
+    };
+    circle.members.push(member);
+  }
+
   if (!member || member.consentStatus !== 'granted') {
     return {circle, triggeredAlerts};
   }
 
-  const now = Date.now();
   const prevBattery = member.currentLocation?.batteryLevel ?? 100;
   const batteryLevel =
     typeof coords.batteryLevel === 'number'
@@ -416,7 +458,7 @@ export function localPushMemberLocation(
   }
 
   member.insideGeofenceIds = currentInsideIds;
-  saveLocalCircle(circle);
+  saveLocalCircle(circle, skipSupabaseSync);
   return {circle, triggeredAlerts};
 }
 

@@ -12,6 +12,7 @@ interface SupabaseMemberRow {
   member_id: string;
   device_code?: string | null;
   circle_code: string;
+  joined_via_code?: string | null;
   name: string;
   role_label: string;
   avatar_color: string;
@@ -29,6 +30,7 @@ interface SupabaseMemberRow {
 }
 
 const activeChannels = new Map<string, RealtimeChannel>();
+const subscribedChannelFlags = new Set<string>();
 let runtimeConfigChecked = false;
 
 export async function ensureSupabaseInitialized(): Promise<boolean> {
@@ -75,6 +77,90 @@ function isDummyDemoGeofence(gf: {name?: string}): boolean {
   );
 }
 
+function rowToTrackedMember(
+  row: SupabaseMemberRow,
+  normalizedCircleCode: string,
+  existing?: TrackedMember | null
+): TrackedMember {
+  const nowMs = Math.round(Number(row.last_seen_at) || Date.now());
+  const latNum =
+    row.lat !== null && row.lat !== undefined ? Number(row.lat) : null;
+  const lngNum =
+    row.lng !== null && row.lng !== undefined ? Number(row.lng) : null;
+  const hasCoords =
+    typeof latNum === 'number' &&
+    typeof lngNum === 'number' &&
+    !Number.isNaN(latNum) &&
+    !Number.isNaN(lngNum);
+
+  // In Zenly mode: 'granted' = Live GPS, 'paused' = Frozen (keep last coordinate visible), 'revoked' = Ghost (hide location)
+  const showLocationOnMap =
+    row.consent_status === 'granted' || row.consent_status === 'paused';
+
+  const snap =
+    hasCoords && showLocationOnMap
+      ? {
+          lat: latNum,
+          lng: lngNum,
+          accuracyMeters: Number(row.accuracy_meters) || 12,
+          speedKmh:
+            row.speed_kmh !== null && row.speed_kmh !== undefined
+              ? Number(row.speed_kmh)
+              : 0,
+          heading:
+            row.heading !== null && row.heading !== undefined
+              ? Number(row.heading)
+              : null,
+          altitudeMeters: null,
+          batteryLevel:
+            typeof row.battery_level === 'number'
+              ? Math.max(0, Math.min(100, Math.round(row.battery_level)))
+              : 92,
+          isCharging: Boolean(row.is_charging),
+          timestamp: nowMs,
+          source: 'gps' as const,
+        }
+      : null;
+
+  const prevHistory = existing?.locationHistory || [];
+  let nextHistory = prevHistory;
+  if (snap) {
+    const lastHist = prevHistory[prevHistory.length - 1];
+    const changedEnough =
+      !lastHist ||
+      Math.abs(lastHist.lat - snap.lat) > 0.00001 ||
+      Math.abs(lastHist.lng - snap.lng) > 0.00001;
+    nextHistory = changedEnough
+      ? [...prevHistory.slice(-40), snap]
+      : prevHistory.length > 0
+        ? prevHistory
+        : [snap];
+  }
+
+  return {
+    id: row.member_id,
+    deviceCode: (row.device_code || row.member_id || normalizedCircleCode)
+      .trim()
+      .toUpperCase(),
+    circleCode: normalizedCircleCode,
+    name: row.name,
+    roleLabel: row.role_label || '🔥 Live',
+    avatarColor: row.avatar_color || existing?.avatarColor || '#0284c7',
+    consentStatus: (row.consent_status as ConsentStatus) || 'granted',
+    shareDuration: (row.share_duration as ShareDuration) || 'always',
+    consentGrantedAt: existing?.consentGrantedAt ?? nowMs,
+    consentExpiresAt: existing?.consentExpiresAt ?? null,
+    consentNote:
+      existing?.consentNote ||
+      'Tersinkronisasi real-time melalui Supabase.',
+    isOnline: row.is_online !== false,
+    lastSeenAt: nowMs,
+    currentLocation: snap,
+    locationHistory: nextHistory,
+    insideGeofenceIds: existing?.insideGeofenceIds ?? [],
+  };
+}
+
 export function mergeMembersIntoCircle(
   baseCircle: CircleRoomState,
   incomingMembers: TrackedMember[]
@@ -88,8 +174,40 @@ export function mergeMembersIntoCircle(
   for (const inc of incomingMembers) {
     if (isDummyDemoMember(inc)) continue;
     const prev = byId.get(inc.id);
-    if (!prev || (inc.lastSeenAt || 0) >= (prev.lastSeenAt || 0)) {
+    if (!prev) {
       byId.set(inc.id, inc);
+      continue;
+    }
+
+    const incTime = inc.lastSeenAt || 0;
+    const prevTime = prev.lastSeenAt || 0;
+    const incHasLoc = Boolean(inc.currentLocation);
+    const prevHasLoc = Boolean(prev.currentLocation);
+
+    // Prefer incoming if newer timestamp, OR if incoming brings a location that prev didn't have (when same/close timestamp)
+    const shouldTakeIncoming =
+      incTime >= prevTime ||
+      (incHasLoc && !prevHasLoc && inc.consentStatus !== 'revoked');
+
+    if (shouldTakeIncoming) {
+      // Preserve accumulated breadcrumb trail
+      const mergedHistory =
+        inc.locationHistory && inc.locationHistory.length >= (prev.locationHistory?.length || 0)
+          ? inc.locationHistory
+          : inc.currentLocation
+            ? [...(prev.locationHistory || []).slice(-40), inc.currentLocation]
+            : prev.locationHistory || [];
+
+      byId.set(inc.id, {
+        ...prev,
+        ...inc,
+        // Don't accidentally drop an existing location if incoming update has null location while status is still granted
+        currentLocation:
+          inc.consentStatus === 'revoked'
+            ? null
+            : inc.currentLocation || prev.currentLocation,
+        locationHistory: mergedHistory,
+      });
     }
   }
   return {
@@ -99,6 +217,78 @@ export function mergeMembersIntoCircle(
     ),
     members: Array.from(byId.values()),
   };
+}
+
+/**
+ * Safely merges a remote Supabase snapshot with local state so an in-flight join
+ * or fresher local GPS tick for `currentMemberId` is NEVER wiped out by a stale poll.
+ */
+export function mergeRemoteCircleWithLocal(
+  remoteCircle: CircleRoomState,
+  localCircle: CircleRoomState | null,
+  currentMemberId: string | null
+): {circle: CircleRoomState; selfMissingRemotely: boolean} {
+  if (
+    !localCircle ||
+    localCircle.circleCode.toUpperCase() !== remoteCircle.circleCode.toUpperCase()
+  ) {
+    return {circle: remoteCircle, selfMissingRemotely: false};
+  }
+
+  const localSelf = currentMemberId
+    ? localCircle.members.find((m) => m.id === currentMemberId) || null
+    : null;
+  const remoteSelf = currentMemberId
+    ? remoteCircle.members.find((m) => m.id === currentMemberId) || null
+    : null;
+
+  const selfMissingRemotely = Boolean(localSelf && !remoteSelf);
+
+  // Preserve locationHistory from localCircle for remote members
+  const enrichedRemoteMembers = remoteCircle.members.map((rm) => {
+    const prevLocal = localCircle.members.find((lm) => lm.id === rm.id);
+    if (!prevLocal) return rm;
+    const mergedHist =
+      rm.currentLocation && prevLocal.locationHistory.length > 0
+        ? (() => {
+            const last =
+              prevLocal.locationHistory[prevLocal.locationHistory.length - 1];
+            const moved =
+              !last ||
+              Math.abs(last.lat - rm.currentLocation.lat) > 0.00001 ||
+              Math.abs(last.lng - rm.currentLocation.lng) > 0.00001;
+            return moved
+              ? [...prevLocal.locationHistory.slice(-40), rm.currentLocation]
+              : prevLocal.locationHistory;
+          })()
+        : rm.locationHistory.length > 0
+          ? rm.locationHistory
+          : prevLocal.locationHistory;
+
+    return {
+      ...rm,
+      locationHistory: mergedHist,
+    };
+  });
+
+  let mergedCircle: CircleRoomState = {
+    ...remoteCircle,
+    members: enrichedRemoteMembers,
+  };
+
+  // Never lose our own device if local state is fresher or remote hasn't persisted our join yet
+  if (localSelf) {
+    const localHasNewerData =
+      !remoteSelf ||
+      (localSelf.lastSeenAt || 0) > (remoteSelf.lastSeenAt || 0) ||
+      (Boolean(localSelf.currentLocation) && !remoteSelf.currentLocation);
+
+    if (localHasNewerData) {
+      mergedCircle = mergeMembersIntoCircle(mergedCircle, [localSelf]);
+    }
+  }
+
+  return {circle: mergedCircle, selfMissingRemotely};
 }
 
 export async function fetchCircleFromSupabase(
@@ -111,7 +301,7 @@ export async function fetchCircleFromSupabase(
   if (!supabase) return null;
 
   try {
-    const [circleRes, membersRes] = await Promise.all([
+    const [circleRes, membersResInitial] = await Promise.all([
       supabase
         .from('trackfam_circles')
         .select('*')
@@ -123,8 +313,17 @@ export async function fetchCircleFromSupabase(
         .or(`circle_code.eq.${normalized},device_code.eq.${normalized}`),
     ]);
 
+    // Fallback if user's Supabase DB hasn't added the device_code column yet
+    let memberRows = membersResInitial.data;
+    if (membersResInitial.error) {
+      const fallbackRes = await supabase
+        .from('trackfam_members')
+        .select('*')
+        .eq('circle_code', normalized);
+      memberRows = fallbackRes.data;
+    }
+
     const circleRow = circleRes.data;
-    const memberRows = membersRes.data;
 
     const baseCircle: CircleRoomState =
       circleRow?.state_json &&
@@ -160,59 +359,7 @@ export async function fetchCircleFromSupabase(
           const existing = baseCircle.members.find(
             (m) => m.id === row.member_id
           );
-          const nowMs = Number(row.last_seen_at) || Date.now();
-          const hasCoords =
-            typeof row.lat === 'number' &&
-            typeof row.lng === 'number' &&
-            !Number.isNaN(row.lat) &&
-            !Number.isNaN(row.lng);
-
-          // In Zenly mode: 'granted' = Live GPS, 'paused' = Frozen (keep last coordinate visible), 'revoked' = Ghost (hide location)
-          const showLocationOnMap =
-            row.consent_status === 'granted' || row.consent_status === 'paused';
-
-          const snap =
-            hasCoords && showLocationOnMap
-              ? {
-                  lat: row.lat!,
-                  lng: row.lng!,
-                  accuracyMeters: row.accuracy_meters ?? 12,
-                  speedKmh: row.speed_kmh ?? 0,
-                  heading: row.heading ?? null,
-                  altitudeMeters: null,
-                  batteryLevel: row.battery_level ?? 92,
-                  isCharging: Boolean(row.is_charging),
-                  timestamp: nowMs,
-                  source: 'gps' as const,
-                }
-              : null;
-
-          return {
-            id: row.member_id,
-            deviceCode: row.device_code || row.circle_code || normalized,
-            circleCode: normalized,
-            name: row.name,
-            roleLabel: row.role_label || '🔥 Live',
-            avatarColor: row.avatar_color || '#0284c7',
-            consentStatus: (row.consent_status as ConsentStatus) || 'granted',
-            shareDuration: (row.share_duration as ShareDuration) || 'always',
-            consentGrantedAt: existing?.consentGrantedAt ?? nowMs,
-            consentExpiresAt: existing?.consentExpiresAt ?? null,
-            consentNote:
-              existing?.consentNote ||
-              'Tersinkronisasi real-time melalui Supabase.',
-            isOnline: row.is_online !== false,
-            lastSeenAt: nowMs,
-            currentLocation: snap,
-            locationHistory: existing?.locationHistory?.length
-              ? snap
-                ? [...existing.locationHistory.slice(-40), snap]
-                : existing.locationHistory
-              : snap
-                ? [snap]
-                : [],
-            insideGeofenceIds: existing?.insideGeofenceIds ?? [],
-          };
+          return rowToTrackedMember(row, normalized, existing);
         });
 
       return {
@@ -269,8 +416,17 @@ export async function lookupCodeOwnerInSupabase(
         .limit(1),
     ]);
 
+    let rawMemberData = membersRes.data;
+    if (membersRes.error) {
+      const fb = await supabase
+        .from('trackfam_members')
+        .select('member_id, circle_code, name')
+        .eq('circle_code', cleaned);
+      rawMemberData = fb.data as typeof membersRes.data;
+    }
+
     const matchedMembers = (
-      (membersRes.data as Array<{
+      (rawMemberData as Array<{
         member_id: string;
         device_code?: string | null;
         circle_code: string;
@@ -305,7 +461,6 @@ export async function lookupCodeOwnerInSupabase(
       cleaned
     ).toUpperCase();
 
-    // Fetch all members currently in that resolved circle for accurate count & names
     let allCircleMembers = matchedMembers;
     if (resolvedCircleCode) {
       const {data: fullRows} = await supabase
@@ -325,8 +480,8 @@ export async function lookupCodeOwnerInSupabase(
     }
 
     const ownerName =
-      exactDeviceOwner?.name ||
       matchedCircle?.owner_name ||
+      exactDeviceOwner?.name ||
       allCircleMembers[0]?.name ||
       null;
 
@@ -368,7 +523,6 @@ export async function connectToDeviceCodeInSupabase(
   let ownerName: string | null = null;
 
   try {
-    // 1. Check both trackfam_members and trackfam_circles for targetInputCode
     const [membersRes, circlesRes] = await Promise.all([
       supabase
         .from('trackfam_members')
@@ -381,8 +535,17 @@ export async function connectToDeviceCodeInSupabase(
         .limit(1),
     ]);
 
+    let rawRows = membersRes.data;
+    if (membersRes.error) {
+      const fb = await supabase
+        .from('trackfam_members')
+        .select('member_id, circle_code, name')
+        .eq('circle_code', cleanedTarget);
+      rawRows = fb.data as typeof membersRes.data;
+    }
+
     const matchedRows = (
-      (membersRes.data as Array<{
+      (rawRows as Array<{
         member_id: string;
         device_code?: string | null;
         circle_code: string;
@@ -407,17 +570,17 @@ export async function connectToDeviceCodeInSupabase(
       );
       if (exactDeviceMatch?.circle_code) {
         resolvedCircleCode = exactDeviceMatch.circle_code.toUpperCase();
-        ownerName = exactDeviceMatch.name || null;
+        ownerName = matchedCircle?.owner_name || exactDeviceMatch.name || null;
       } else if (matchedRows[0]?.circle_code) {
         resolvedCircleCode = matchedRows[0].circle_code.toUpperCase();
-        ownerName = matchedRows[0].name || null;
+        ownerName = matchedCircle?.owner_name || matchedRows[0].name || null;
       }
     } else if (matchedCircle?.circle_code) {
       resolvedCircleCode = matchedCircle.circle_code.toUpperCase();
       ownerName = matchedCircle.owner_name || null;
     }
 
-    // 2. Move my device (and any members already connected with myOldCircleCode) into resolvedCircleCode so both families/devices merge seamlessly
+    // Move my device (and any members already connected with myOldCircleCode) into resolvedCircleCode
     const orFilters: string[] = [];
     if (cleanedMyDevice) {
       orFilters.push(`device_code.eq.${cleanedMyDevice}`);
@@ -450,7 +613,7 @@ export async function connectToDeviceCodeInSupabase(
       }
     }
 
-    // Also ensure any member whose device_code === cleanedTarget has circle_code === resolvedCircleCode
+    // Ensure the target device owner row also points to resolvedCircleCode
     await supabase
       .from('trackfam_members')
       .update({
@@ -470,6 +633,33 @@ export async function connectToDeviceCodeInSupabase(
   }
 }
 
+/**
+ * Broadcasts a single member's live state over the active Supabase Realtime Channel
+ * so peer devices (like User 1 when User 2 joins) receive it in <100ms.
+ */
+export function announceMemberToActiveChannel(
+  circleCode: string,
+  member: TrackedMember
+): void {
+  const normalized = circleCode.trim().toUpperCase();
+  if (!normalized || !member) return;
+  const ch = activeChannels.get(normalized);
+  if (!ch || !subscribedChannelFlags.has(normalized)) return;
+
+  const normalizedMember: TrackedMember = {
+    ...member,
+    circleCode: normalized,
+  };
+
+  ch.send({
+    type: 'broadcast',
+    event: 'member:update',
+    payload: {circleCode: normalized, member: normalizedMember},
+  }).catch(() => {});
+
+  ch.track({member: normalizedMember, updatedAt: Date.now()}).catch(() => {});
+}
+
 export async function syncCircleToSupabase(
   circle: CircleRoomState,
   activeMemberId?: string | null,
@@ -477,6 +667,7 @@ export async function syncCircleToSupabase(
     ownerDeviceCode?: string;
     ownerName?: string;
     joinedViaCode?: string;
+    skipCircleUpsert?: boolean;
   }
 ): Promise<void> {
   const normalized = circle.circleCode.trim().toUpperCase();
@@ -485,88 +676,131 @@ export async function syncCircleToSupabase(
   const supabase = getSupabaseClient();
   if (!supabase) return;
 
-  // 1. Broadcast immediately over Supabase Realtime Channel for instant peer-to-peer sync
-  const ch = activeChannels.get(normalized);
-  if (ch) {
-    ch.send({
-      type: 'broadcast',
-      event: 'circle:sync',
-      payload: {circle},
-    }).catch(() => {});
+  const activeMe = activeMemberId
+    ? circle.members.find((m) => m.id === activeMemberId) || null
+    : null;
 
-    if (activeMemberId) {
-      const me = circle.members.find((m) => m.id === activeMemberId);
-      if (me) {
-        ch.track({member: me, updatedAt: Date.now()}).catch(() => {});
-      }
+  // 1. Broadcast immediately over Supabase Realtime Channel for instant bidirectional peer-to-peer sync
+  const ch = activeChannels.get(normalized);
+  if (ch && subscribedChannelFlags.has(normalized)) {
+    if (activeMe) {
+      const normalizedMe: TrackedMember = {
+        ...activeMe,
+        circleCode: normalized,
+      };
+      ch.send({
+        type: 'broadcast',
+        event: 'member:update',
+        payload: {circleCode: normalized, member: normalizedMe},
+      }).catch(() => {});
+      ch.track({member: normalizedMe, updatedAt: Date.now()}).catch(() => {});
+    }
+
+    if (!options?.skipCircleUpsert) {
+      ch.send({
+        type: 'broadcast',
+        event: 'circle:sync',
+        payload: {circle: {...circle, circleCode: normalized}},
+      }).catch(() => {});
     }
   }
 
   // 2. Persist to Supabase Postgres tables (trackfam_circles & trackfam_members)
   try {
-    const circlePayload: Record<string, unknown> = {
-      circle_code: normalized,
-      circle_name: circle.circleName,
-      state_json: circle,
-      updated_at: new Date().toISOString(),
-    };
-    if (options?.ownerDeviceCode) {
-      circlePayload.owner_device_code = options.ownerDeviceCode.toUpperCase();
-    }
-    if (options?.ownerName) {
-      circlePayload.owner_name = options.ownerName;
+    if (!options?.skipCircleUpsert) {
+      const circlePayload: Record<string, unknown> = {
+        circle_code: normalized,
+        circle_name: circle.circleName,
+        state_json: {...circle, circleCode: normalized},
+        updated_at: new Date().toISOString(),
+      };
+      if (options?.ownerDeviceCode) {
+        circlePayload.owner_device_code = options.ownerDeviceCode.toUpperCase();
+      }
+      if (options?.ownerName) {
+        circlePayload.owner_name = options.ownerName;
+      }
+
+      const {error: circleErr} = await supabase
+        .from('trackfam_circles')
+        .upsert(circlePayload, {onConflict: 'circle_code'});
+
+      if (circleErr) {
+        await supabase.from('trackfam_circles').upsert(
+          {
+            circle_code: normalized,
+            circle_name: circle.circleName,
+            state_json: {...circle, circleCode: normalized},
+            updated_at: new Date().toISOString(),
+          },
+          {onConflict: 'circle_code'}
+        );
+      }
     }
 
-    const {error: circleErr} = await supabase
-      .from('trackfam_circles')
-      .upsert(circlePayload, {onConflict: 'circle_code'});
-
-    if (circleErr) {
-      // Fallback if user hasn't run the SQL migration adding owner_device_code / owner_name yet
-      await supabase.from('trackfam_circles').upsert(
-        {
-          circle_code: normalized,
-          circle_name: circle.circleName,
-          state_json: circle,
-          updated_at: new Date().toISOString(),
-        },
-        {onConflict: 'circle_code'}
-      );
-    }
-
-    // Only upsert the active/modified member so Device A never overwrites Device B's fresh coordinates
+    // Only upsert the active/modified member so Device A NEVER overwrites Device B's fresh coordinates
     const targetMembers = activeMemberId
       ? circle.members.filter((m) => m.id === activeMemberId)
       : circle.members;
 
-    const membersToUpsert = targetMembers.map((m) => ({
-      member_id: m.id,
-      device_code: m.deviceCode || normalized,
-      circle_code: normalized,
-      joined_via_code: options?.joinedViaCode || null,
-      name: m.name,
-      role_label: m.roleLabel,
-      avatar_color: m.avatarColor,
-      consent_status: m.consentStatus,
-      share_duration: m.shareDuration,
-      lat: m.currentLocation?.lat ?? null,
-      lng: m.currentLocation?.lng ?? null,
-      accuracy_meters: m.currentLocation?.accuracyMeters ?? null,
-      speed_kmh: m.currentLocation?.speedKmh ?? null,
-      heading: m.currentLocation?.heading ?? null,
-      battery_level: m.currentLocation?.batteryLevel ?? 92,
-      is_charging: Boolean(m.currentLocation?.isCharging),
-      is_online: m.isOnline,
-      last_seen_at: m.lastSeenAt || Date.now(),
-      updated_at: new Date().toISOString(),
-    }));
+    const membersToUpsert = targetMembers.map((m) => {
+      const rawBattery = m.currentLocation?.batteryLevel;
+      const safeBattery =
+        typeof rawBattery === 'number' && !Number.isNaN(rawBattery)
+          ? Math.max(0, Math.min(100, Math.round(rawBattery)))
+          : 92;
+
+      return {
+        member_id: m.id,
+        device_code: (m.deviceCode || m.id || normalized).trim().toUpperCase(),
+        circle_code: normalized,
+        joined_via_code: options?.joinedViaCode
+          ? options.joinedViaCode.trim().toUpperCase()
+          : null,
+        name: m.name,
+        role_label: m.roleLabel || '🔥 Live',
+        avatar_color: m.avatarColor || '#0284c7',
+        consent_status: m.consentStatus || 'granted',
+        share_duration: m.shareDuration || 'always',
+        lat:
+          typeof m.currentLocation?.lat === 'number' &&
+          !Number.isNaN(m.currentLocation.lat)
+            ? m.currentLocation.lat
+            : null,
+        lng:
+          typeof m.currentLocation?.lng === 'number' &&
+          !Number.isNaN(m.currentLocation.lng)
+            ? m.currentLocation.lng
+            : null,
+        accuracy_meters:
+          typeof m.currentLocation?.accuracyMeters === 'number' &&
+          !Number.isNaN(m.currentLocation.accuracyMeters)
+            ? m.currentLocation.accuracyMeters
+            : null,
+        speed_kmh:
+          typeof m.currentLocation?.speedKmh === 'number' &&
+          !Number.isNaN(m.currentLocation.speedKmh)
+            ? m.currentLocation.speedKmh
+            : null,
+        heading:
+          typeof m.currentLocation?.heading === 'number' &&
+          !Number.isNaN(m.currentLocation.heading)
+            ? m.currentLocation.heading
+            : null,
+        battery_level: safeBattery,
+        is_charging: Boolean(m.currentLocation?.isCharging),
+        is_online: m.isOnline !== false,
+        last_seen_at: Math.round(Number(m.lastSeenAt) || Date.now()),
+        updated_at: new Date().toISOString(),
+      };
+    });
 
     if (membersToUpsert.length > 0) {
       const {error} = await supabase
         .from('trackfam_members')
         .upsert(membersToUpsert, {onConflict: 'member_id'});
 
-      // Fallback if the user hasn't run the new SQL with joined_via_code / device_code column yet
+      // Graceful fallback if the user hasn't migrated joined_via_code / device_code columns yet
       if (error) {
         const noJoinedVia = membersToUpsert.map(
           ({joined_via_code: _jv, ...rest}) => rest
@@ -578,14 +812,17 @@ export async function syncCircleToSupabase(
           const legacyMembers = noJoinedVia.map(
             ({device_code: _dc, ...rest}) => rest
           );
-          await supabase
+          const {error: err3} = await supabase
             .from('trackfam_members')
             .upsert(legacyMembers, {onConflict: 'member_id'});
+          if (err3) {
+            console.warn('[TrackFam] Supabase member upsert failed:', err3.message);
+          }
         }
       }
     }
-  } catch {
-    // Table might not be created yet; Realtime Broadcast + Presence still works
+  } catch (err) {
+    console.warn('[TrackFam] Supabase sync warning:', err);
   }
 }
 
@@ -630,6 +867,7 @@ export function subscribeToSupabaseCircle(
 
     const existing = activeChannels.get(normalized);
     if (existing) {
+      subscribedChannelFlags.delete(normalized);
       supabase.removeChannel(existing);
       activeChannels.delete(normalized);
     }
@@ -640,19 +878,101 @@ export function subscribeToSupabaseCircle(
       },
     });
 
+    const applyIncomingMembers = (incomingMembers: TrackedMember[]) => {
+      if (cancelled || incomingMembers.length === 0) return;
+      const current = getCurrentState().circle || getLocalCircle(normalized);
+      onCircleUpdate(mergeMembersIntoCircle(current, incomingMembers));
+    };
+
     channel
+      // 1. Instant single-member live GPS / profile update
+      .on('broadcast', {event: 'member:update'}, (payload) => {
+        const incomingMember = payload?.payload?.member as
+          | TrackedMember
+          | undefined;
+        const payloadCode = (
+          (payload?.payload?.circleCode as string | undefined) ||
+          incomingMember?.circleCode ||
+          ''
+        )
+          .trim()
+          .toUpperCase();
+        if (!incomingMember || payloadCode !== normalized) return;
+        applyIncomingMembers([
+          {...incomingMember, circleCode: normalized},
+        ]);
+      })
+      // 2. Peer handshake: when User 2 joins, User 1 immediately merges User 2 AND replies with User 1's own live state
+      .on('broadcast', {event: 'peer:hello'}, (payload) => {
+        const peerMember = payload?.payload?.member as
+          | TrackedMember
+          | undefined;
+        const payloadCode = (
+          (payload?.payload?.circleCode as string | undefined) ||
+          peerMember?.circleCode ||
+          ''
+        )
+          .trim()
+          .toUpperCase();
+        if (payloadCode !== normalized) return;
+
+        if (peerMember) {
+          applyIncomingMembers([{...peerMember, circleCode: normalized}]);
+        }
+
+        // Reply immediately with our own current device state so the newcomer sees us too
+        const {circle, currentMemberId} = getCurrentState();
+        if (circle && currentMemberId) {
+          const me = circle.members.find((m) => m.id === currentMemberId);
+          if (me) {
+            channel
+              .send({
+                type: 'broadcast',
+                event: 'member:update',
+                payload: {
+                  circleCode: normalized,
+                  member: {...me, circleCode: normalized},
+                },
+              })
+              .catch(() => {});
+          }
+        }
+      })
+      // 3. Full circle metadata sync (geofences, notifications, members)
       .on('broadcast', {event: 'circle:sync'}, (payload) => {
         const incoming = payload?.payload?.circle as
           | CircleRoomState
           | undefined;
-        if (!incoming || incoming.circleCode !== normalized) return;
-        const current = getCurrentState().circle;
+        if (
+          !incoming ||
+          incoming.circleCode.trim().toUpperCase() !== normalized
+        ) {
+          return;
+        }
+        const {circle: current, currentMemberId} = getCurrentState();
         if (current) {
-          onCircleUpdate(mergeMembersIntoCircle(current, incoming.members));
+          const merged = mergeMembersIntoCircle(current, incoming.members);
+          onCircleUpdate({
+            ...merged,
+            geofences:
+              incoming.geofences && incoming.geofences.length > 0
+                ? incoming.geofences
+                : merged.geofences,
+            notifications:
+              incoming.notifications && incoming.notifications.length > 0
+                ? incoming.notifications
+                : merged.notifications,
+          });
         } else {
-          onCircleUpdate(incoming);
+          const {circle: safeMerged} = mergeRemoteCircleWithLocal(
+            incoming,
+            current,
+            currentMemberId
+          );
+          onCircleUpdate(safeMerged);
         }
       })
+      // 4. Presence sync & join (immediate awareness of all connected peers)
       .on('presence', {event: 'sync'}, () => {
         const presenceState = channel.presenceState<{
           member?: TrackedMember;
@@ -662,17 +982,19 @@ export function subscribeToSupabaseCircle(
         for (const key of Object.keys(presenceState)) {
           const list = presenceState[key];
           for (const item of list) {
-            if (item.member && item.member.circleCode === normalized) {
-              onlineMembers.push(item.member);
+            if (
+              item.member &&
+              item.member.circleCode.trim().toUpperCase() === normalized
+            ) {
+              onlineMembers.push({...item.member, circleCode: normalized});
             }
           }
         }
         if (onlineMembers.length > 0) {
-          const current =
-            getCurrentState().circle || getLocalCircle(normalized);
-          onCircleUpdate(mergeMembersIntoCircle(current, onlineMembers));
+          applyIncomingMembers(onlineMembers);
         }
       })
+      // 5. Postgres Changes on trackfam_members (DIRECT payload merge — zero extra round-trip!)
       .on(
         'postgres_changes',
         {
@@ -681,13 +1003,37 @@ export function subscribeToSupabaseCircle(
           table: 'trackfam_members',
           filter: `circle_code=eq.${normalized}`,
         },
-        async () => {
-          const fresh = await fetchCircleFromSupabase(normalized);
-          if (fresh) {
-            onCircleUpdate(fresh);
+        (payload) => {
+          if (cancelled) return;
+          const {circle: current} = getCurrentState();
+          const base = current || getLocalCircle(normalized);
+
+          if (payload.eventType === 'DELETE') {
+            const deletedId = (payload.old as {member_id?: string})?.member_id;
+            if (deletedId) {
+              onCircleUpdate({
+                ...base,
+                members: base.members.filter((m) => m.id !== deletedId),
+              });
+            }
+            return;
+          }
+
+          const newRow = payload.new as SupabaseMemberRow | undefined;
+          if (newRow && newRow.member_id && !isDummyDemoMember(newRow)) {
+            const existing = base.members.find(
+              (m) => m.id === newRow.member_id
+            );
+            const updatedMember = rowToTrackedMember(
+              newRow,
+              normalized,
+              existing
+            );
+            onCircleUpdate(mergeMembersIntoCircle(base, [updatedMember]));
           }
         }
       )
+      // 6. Postgres Changes on trackfam_circles (geofences & circle metadata updates)
       .on(
         'postgres_changes',
         {
@@ -697,28 +1043,78 @@ export function subscribeToSupabaseCircle(
           filter: `circle_code=eq.${normalized}`,
         },
         async () => {
+          if (cancelled) return;
           const fresh = await fetchCircleFromSupabase(normalized);
-          if (fresh) {
-            onCircleUpdate(fresh);
+          if (fresh && !cancelled) {
+            const {circle: current, currentMemberId} = getCurrentState();
+            const {circle: safeMerged} = mergeRemoteCircleWithLocal(
+              fresh,
+              current,
+              currentMemberId
+            );
+            onCircleUpdate(safeMerged);
           }
         }
       )
       .subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
+          subscribedChannelFlags.add(normalized);
           const {circle, currentMemberId} = getCurrentState();
-          if (circle && currentMemberId) {
-            const me = circle.members.find((m) => m.id === currentMemberId);
-            if (me) {
-              await channel
-                .track({member: me, updatedAt: Date.now()})
-                .catch(() => {});
+          const me =
+            circle && currentMemberId
+              ? circle.members.find((m) => m.id === currentMemberId) || null
+              : null;
+
+          if (me) {
+            const normalizedMe: TrackedMember = {
+              ...me,
+              circleCode: normalized,
+            };
+            await channel
+              .track({member: normalizedMe, updatedAt: Date.now()})
+              .catch(() => {});
+            await channel
+              .send({
+                type: 'broadcast',
+                event: 'peer:hello',
+                payload: {circleCode: normalized, member: normalizedMe},
+              })
+              .catch(() => {});
+          } else {
+            await channel
+              .send({
+                type: 'broadcast',
+                event: 'peer:hello',
+                payload: {circleCode: normalized},
+              })
+              .catch(() => {});
+          }
+
+          // Reconcile full DB state once subscribed without wiping local self
+          const fresh = await fetchCircleFromSupabase(normalized);
+          if (fresh && !cancelled) {
+            const latest = getCurrentState();
+            const {circle: safeMerged, selfMissingRemotely} =
+              mergeRemoteCircleWithLocal(
+                fresh,
+                latest.circle,
+                latest.currentMemberId
+              );
+            onCircleUpdate(safeMerged);
+            if (selfMissingRemotely && latest.currentMemberId) {
+              void syncCircleToSupabase(safeMerged, latest.currentMemberId, {
+                skipCircleUpsert: true,
+              });
             }
           }
+        } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR') {
+          subscribedChannelFlags.delete(normalized);
         }
       });
 
     activeChannels.set(normalized, channel);
     cleanupFn = () => {
+      subscribedChannelFlags.delete(normalized);
       activeChannels.delete(normalized);
       supabase.removeChannel(channel);
     };

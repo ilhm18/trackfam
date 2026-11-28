@@ -1,6 +1,6 @@
 -- ============================================================================
--- TRACKFAM — SUPABASE REALTIME SCHEMA
--- Konsep: Buat Kode Baru / Gabung Kode atau Link (Terintegrasi Pemilik Kode)
+-- TRACKFAM — SUPABASE REALTIME SCHEMA (BIDIRECTIONAL REALTIME FIX)
+-- Konsep: Buat Kode Baru / Gabung Kode atau Link (Saling Melihat Real-Time)
 -- Jalankan script SQL ini di Supabase Dashboard -> SQL Editor -> New Query -> Run
 -- ============================================================================
 
@@ -14,7 +14,7 @@ create table if not exists public.trackfam_circles (
   updated_at timestamptz not null default now()
 );
 
--- 2. Tabel Perangkat & Anggota Keluarga (1 baris per perangkat, device_code unik + circle_code terintegrasi)
+-- 2. Tabel Perangkat & Anggota Keluarga (1 baris per perangkat, saling terhubung lewat circle_code)
 create table if not exists public.trackfam_members (
   member_id text primary key,
   device_code text not null,
@@ -50,13 +50,60 @@ alter table public.trackfam_members
 alter table public.trackfam_members
   add column if not exists joined_via_code text;
 
-update public.trackfam_members
-  set device_code = circle_code
-  where device_code is null;
-
+-- Normalisasi data lama agar semua circle_code & device_code selalu HURUF BESAR tanpa spasi
+-- (Penting agar filter Supabase Realtime circle_code=eq.TF-XXXX selalu cocok 2 arah!)
 update public.trackfam_circles
-  set owner_device_code = circle_code
-  where owner_device_code is null;
+  set
+    circle_code = upper(trim(circle_code)),
+    owner_device_code = upper(trim(coalesce(nullif(owner_device_code, ''), circle_code)))
+  where circle_code is not null;
+
+update public.trackfam_members
+  set
+    circle_code = upper(trim(circle_code)),
+    device_code = upper(trim(coalesce(nullif(device_code, ''), member_id))),
+    joined_via_code = case
+      when joined_via_code is not null and trim(joined_via_code) <> ''
+        then upper(trim(joined_via_code))
+      else null
+    end
+  where circle_code is not null;
+
+-- Trigger otomatis agar setiap INSERT / UPDATE selalu menormalisasi kode menjadi HURUF BESAR
+create or replace function public.normalize_trackfam_codes()
+returns trigger
+language plpgsql
+as $$
+begin
+  if tg_table_name = 'trackfam_circles' then
+    new.circle_code := upper(trim(new.circle_code));
+    if new.owner_device_code is not null and trim(new.owner_device_code) <> '' then
+      new.owner_device_code := upper(trim(new.owner_device_code));
+    end if;
+    new.updated_at := now();
+  elsif tg_table_name = 'trackfam_members' then
+    new.circle_code := upper(trim(new.circle_code));
+    new.device_code := upper(trim(coalesce(nullif(new.device_code, ''), new.member_id)));
+    if new.joined_via_code is not null and trim(new.joined_via_code) <> '' then
+      new.joined_via_code := upper(trim(new.joined_via_code));
+    else
+      new.joined_via_code := null;
+    end if;
+    new.updated_at := now();
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_normalize_trackfam_circles on public.trackfam_circles;
+create trigger trg_normalize_trackfam_circles
+  before insert or update on public.trackfam_circles
+  for each row execute function public.normalize_trackfam_codes();
+
+drop trigger if exists trg_normalize_trackfam_members on public.trackfam_members;
+create trigger trg_normalize_trackfam_members
+  before insert or update on public.trackfam_members
+  for each row execute function public.normalize_trackfam_codes();
 
 -- Index untuk pencarian kode pemilik & integrasi lingkaran secara cepat
 create index if not exists idx_trackfam_circles_owner_device_code
@@ -68,41 +115,45 @@ create index if not exists idx_trackfam_members_circle_code
 create index if not exists idx_trackfam_members_device_code
   on public.trackfam_members(device_code);
 
--- 3. Pastikan Supabase Realtime mengirim seluruh kolom saat UPDATE / DELETE
+-- 3. Pastikan Supabase Realtime mengirim seluruh kolom saat INSERT / UPDATE / DELETE
 alter table public.trackfam_circles replica identity full;
 alter table public.trackfam_members replica identity full;
 
--- 4. Row Level Security (RLS) Tanpa Login (Public Anonymous Access)
+-- 4. Hak Akses & Row Level Security (RLS) Tanpa Login (Public Anonymous Realtime Access)
+grant usage on schema public to anon, authenticated;
+grant all on table public.trackfam_circles to anon, authenticated;
+grant all on table public.trackfam_members to anon, authenticated;
+
 alter table public.trackfam_circles enable row level security;
 alter table public.trackfam_members enable row level security;
 
 drop policy if exists "Allow public read trackfam_circles" on public.trackfam_circles;
 create policy "Allow public read trackfam_circles"
-  on public.trackfam_circles for select using (true);
+  on public.trackfam_circles for select to anon, authenticated using (true);
 
 drop policy if exists "Allow public insert trackfam_circles" on public.trackfam_circles;
 create policy "Allow public insert trackfam_circles"
-  on public.trackfam_circles for insert with check (true);
+  on public.trackfam_circles for insert to anon, authenticated with check (true);
 
 drop policy if exists "Allow public update trackfam_circles" on public.trackfam_circles;
 create policy "Allow public update trackfam_circles"
-  on public.trackfam_circles for update using (true) with check (true);
+  on public.trackfam_circles for update to anon, authenticated using (true) with check (true);
 
 drop policy if exists "Allow public read trackfam_members" on public.trackfam_members;
 create policy "Allow public read trackfam_members"
-  on public.trackfam_members for select using (true);
+  on public.trackfam_members for select to anon, authenticated using (true);
 
 drop policy if exists "Allow public insert trackfam_members" on public.trackfam_members;
 create policy "Allow public insert trackfam_members"
-  on public.trackfam_members for insert with check (true);
+  on public.trackfam_members for insert to anon, authenticated with check (true);
 
 drop policy if exists "Allow public update trackfam_members" on public.trackfam_members;
 create policy "Allow public update trackfam_members"
-  on public.trackfam_members for update using (true) with check (true);
+  on public.trackfam_members for update to anon, authenticated using (true) with check (true);
 
 drop policy if exists "Allow public delete trackfam_members" on public.trackfam_members;
 create policy "Allow public delete trackfam_members"
-  on public.trackfam_members for delete using (true);
+  on public.trackfam_members for delete to anon, authenticated using (true);
 
 -- 5. Daftarkan kedua tabel ke publikasi Supabase Realtime
 do $$
