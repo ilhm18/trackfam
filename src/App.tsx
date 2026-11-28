@@ -85,13 +85,26 @@ function generateFreshDeviceCode(): string {
   return `TF-${suffix}`;
 }
 
-function getOrCreateDeviceCode(): string {
+function getSavedDeviceCode(): string {
   const saved = localStorage.getItem('trackfam_device_code');
   if (saved && saved.trim().length >= 4) {
     return saved.trim().toUpperCase();
   }
-  const created = generateFreshDeviceCode();
-  localStorage.setItem('trackfam_device_code', created);
+  return '';
+}
+
+function getOrCreateDeviceMemberId(): string {
+  const saved = localStorage.getItem('lacakkita_member_id');
+  if (saved && saved.trim().length >= 4) {
+    return saved.trim();
+  }
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  let rand = '';
+  for (let i = 0; i < 8; i++) {
+    rand += chars[Math.floor(Math.random() * chars.length)];
+  }
+  const created = `dev-${rand}`;
+  localStorage.setItem('lacakkita_member_id', created);
   return created;
 }
 
@@ -288,13 +301,16 @@ export default function App() {
   // Active Navigation Section
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('map');
 
-  // Unique Per-Device Code (Kode Perangkat Saya, e.g. TF-4K9M)
+  // Unique Per-Device Code — KOSONG pada pertama kali dibuka sampai user klik "Buat Kode Unik"
   const [myDeviceCode, setMyDeviceCode] = useState<string>(() =>
-    getOrCreateDeviceCode()
+    getSavedDeviceCode()
+  );
+  const [pendingNewCode, setPendingNewCode] = useState<string>(() =>
+    getSavedDeviceCode()
   );
   const [copiedDeviceCode, setCopiedDeviceCode] = useState(false);
 
-  // Active Family Circle Code (starts as myDeviceCode, or connects to another user's code via input/link)
+  // Active Family Circle Code — KOSONG pada pertama kali dibuka (kecuali membuka link undangan atau sudah pernah membuat/gabung kode)
   const [circleCode, setCircleCode] = useState<string>(() => {
     const params = new URLSearchParams(window.location.search);
     const fromUrl = params.get('connect') || params.get('circle');
@@ -305,7 +321,7 @@ export default function App() {
     if (saved && saved.trim() && saved.trim().toUpperCase() !== 'LK-2026') {
       return saved.trim().toUpperCase();
     }
-    return getOrCreateDeviceCode();
+    return getSavedDeviceCode();
   });
   const circleCodeRef = useRef<string>(circleCode);
   useEffect(() => {
@@ -472,6 +488,7 @@ export default function App() {
   const [showJoinConsentModal, setShowJoinConsentModal] = useState<boolean>(
     () =>
       incomingInviteParams.isJoinLink ||
+      !circleCode ||
       !localStorage.getItem('lacakkita_onboarded')
   );
   const [onboardingMode, setOnboardingMode] = useState<'create' | 'join'>(() =>
@@ -587,6 +604,11 @@ export default function App() {
 
   // Connect to Real-Time Supabase + WebSocket Server + PostgreSQL Multi-User Sync (with automatic Static Fallback)
   useEffect(() => {
+    if (!circleCode.trim()) {
+      setCircleState(null);
+      setWsConnected(false);
+      return;
+    }
     localStorage.setItem('lacakkita_circle_code', circleCode);
     const urlParams = new URLSearchParams(window.location.search);
 
@@ -752,17 +774,26 @@ export default function App() {
   // Register or sync current device member profile in the active Circle
   const handleRegisterOrActivateMyDevice = useCallback(
     async (overrideCircleCode?: string) => {
-      const targetCircle = (overrideCircleCode || circleCode).trim().toUpperCase();
-      const preferredMemberId = currentMemberId || `dev-${myDeviceCode}`;
+      const targetCircle = (overrideCircleCode || circleCodeRef.current || circleCode)
+        .trim()
+        .toUpperCase();
+      if (!targetCircle) {
+        setShowJoinConsentModal(true);
+        return null;
+      }
+      const preferredMemberId = currentMemberId || getOrCreateDeviceMemberId();
+      const effectiveDeviceCode = myDeviceCode || targetCircle;
       const payload = {
         id: preferredMemberId,
-        deviceCode: myDeviceCode,
+        deviceCode: effectiveDeviceCode,
         name: myProfileName.trim() || 'Perangkat Saya',
         roleLabel: myRoleLabel.trim() || '🔥 Live',
         avatarColor: '#0284c7',
         consentStatus: 'granted' as const,
         shareDuration: myShareDuration,
-        consentNote: `Perangkat aktif dengan Kode ${myDeviceCode}.`,
+        consentNote: myDeviceCode
+          ? `Perangkat aktif dengan Kode Unik ${myDeviceCode}.`
+          : `Terintegrasi ke Kode ${targetCircle}.`,
       };
 
       try {
@@ -1210,25 +1241,20 @@ export default function App() {
 
     setIsJoiningSubmitting(true);
 
-    // Ensure myDeviceCode is persisted cleanly
-    localStorage.setItem('trackfam_device_code', myDeviceCode);
-    const preferredId = currentMemberId || `dev-${myDeviceCode}`;
+    const preferredId = currentMemberId || getOrCreateDeviceMemberId();
 
-    let targetCircle = myDeviceCode;
+    let activeOwnCode = myDeviceCode;
+    let targetCircle = '';
     let joinedViaCode: string | undefined;
     let ownerNameFound: string | null = null;
     let preloadedRemoteCircle: CircleRoomState | null = null;
 
-    if (
-      onboardingMode === 'join' &&
-      requestedConnectCode &&
-      requestedConnectCode !== myDeviceCode
-    ) {
+    if (onboardingMode === 'join' && requestedConnectCode) {
       joinedViaCode = requestedConnectCode;
       const supaRes = await connectToDeviceCodeInSupabase(
         requestedConnectCode,
         preferredId,
-        myDeviceCode,
+        activeOwnCode,
         circleCode
       );
       targetCircle = supaRes.resolvedCircleCode || requestedConnectCode;
@@ -1246,7 +1272,7 @@ export default function App() {
           body: JSON.stringify({
             targetCode: requestedConnectCode,
             myMemberId: preferredId,
-            myDeviceCode,
+            myDeviceCode: activeOwnCode,
             myOldCircleCode: circleCode,
           }),
         });
@@ -1264,13 +1290,19 @@ export default function App() {
         // Ignore on static hosting
       }
     } else {
-      // Create New Code mode: this device owns targetCircle === myDeviceCode
-      targetCircle = myDeviceCode;
+      // Create New Unique Code mode: generate if user hasn't clicked preview button yet
+      const createdCode =
+        (pendingNewCode || '').trim().toUpperCase() || generateFreshDeviceCode();
+      activeOwnCode = createdCode;
+      targetCircle = createdCode;
+      setPendingNewCode(createdCode);
+      setMyDeviceCode(createdCode);
+      localStorage.setItem('trackfam_device_code', createdCode);
     }
 
     const payload = {
       id: preferredId,
-      deviceCode: myDeviceCode,
+      deviceCode: activeOwnCode || targetCircle,
       name: finalName,
       roleLabel: joinRole.trim() || '🔥 Live',
       consentStatus: 'granted' as const,
@@ -1278,8 +1310,8 @@ export default function App() {
       requestId: incomingInviteParams.requestId || undefined,
       consentNote:
         onboardingMode === 'join'
-          ? `Terintegrasi dengan pemilik kode ${ownerNameFound || joinedViaCode || targetCircle} (Kode Perangkat: ${myDeviceCode}).`
-          : `Pemilik Kode Perangkat ${myDeviceCode}.`,
+          ? `Terintegrasi dengan pemilik kode ${ownerNameFound || joinedViaCode || targetCircle}.`
+          : `Pemilik Kode Unik ${targetCircle}.`,
     };
 
     try {
@@ -1334,7 +1366,7 @@ export default function App() {
           setCircleState(finalMergedCircle);
           await syncCircleToSupabase(finalMergedCircle, newMemberId, {
             ownerDeviceCode:
-              onboardingMode === 'create' ? myDeviceCode : undefined,
+              onboardingMode === 'create' ? targetCircle : undefined,
             ownerName: onboardingMode === 'create' ? finalName : undefined,
             joinedViaCode,
           });
@@ -1356,7 +1388,23 @@ export default function App() {
                 : `Terhubung ke Kode ${targetCircle}!`,
               message: ownerNameFound
                 ? `Anda sekarang terhubung langsung dengan ${ownerNameFound} di peta keluarga (${targetCircle}).`
-                : `Perangkat Anda (${myDeviceCode}) berhasil terintegrasi ke keluarga kode ${targetCircle}.`,
+                : `Perangkat Anda berhasil terintegrasi ke keluarga kode ${targetCircle}.`,
+              lat: null,
+              lng: null,
+              timestamp: Date.now(),
+              readByMemberIds: [],
+            },
+          ]);
+        } else {
+          handleIncomingAlerts([
+            {
+              id: `notif-created-${Date.now()}`,
+              circleCode: targetCircle,
+              memberId: newMemberId,
+              memberName: finalName,
+              type: 'consent_granted',
+              title: `Kode Unik ${targetCircle} Siap Dibagikan!`,
+              message: `Bagikan kode ${targetCircle} atau link undangan ke keluarga agar mereka bisa bergabung ke peta Anda.`,
               lat: null,
               lng: null,
               timestamp: Date.now(),
@@ -1386,7 +1434,7 @@ export default function App() {
     const isOnboarded = localStorage.getItem('lacakkita_onboarded') === 'true';
     const savedId = localStorage.getItem('lacakkita_member_id');
     const savedAutoGps = localStorage.getItem('lacakkita_auto_gps') === 'true';
-    if (isOnboarded && savedId) {
+    if (isOnboarded && savedId && circleCode) {
       autoResumedRef.current = true;
       void handleRegisterOrActivateMyDevice().then((activeId) => {
         if (activeId && savedAutoGps) {
@@ -1394,7 +1442,7 @@ export default function App() {
         }
       });
     }
-  }, [handleRegisterOrActivateMyDevice, startGpsWatchForMember]);
+  }, [circleCode, handleRegisterOrActivateMyDevice, startGpsWatchForMember]);
 
   useEffect(() => {
     return () => {
@@ -1785,6 +1833,8 @@ export default function App() {
     };
   }, [routeTargetMember]);
 
+  const activeShareCode = circleCode || myDeviceCode;
+
   const buildFamilyInviteUrl = useCallback(
     (opts?: {
       targetName?: string;
@@ -1793,8 +1843,11 @@ export default function App() {
     }) => {
       const base = getShareableBaseUrl();
       const params = new URLSearchParams();
-      params.set('connect', myDeviceCode);
-      params.set('circle', circleCode);
+      const codeToShare = circleCode || myDeviceCode;
+      if (codeToShare) {
+        params.set('connect', codeToShare);
+        params.set('circle', codeToShare);
+      }
       params.set('join', '1');
       if (myProfileName.trim()) {
         params.set('inviter', myProfileName.trim());
@@ -1827,19 +1880,35 @@ export default function App() {
   );
 
   const handleCopyCircleLink = () => {
+    if (!activeShareCode) {
+      setOnboardingMode('create');
+      setShowJoinConsentModal(true);
+      return;
+    }
     const shareUrl = buildFamilyInviteUrl();
     navigator.clipboard?.writeText(shareUrl);
     setCopiedCode(true);
     setTimeout(() => setCopiedCode(false), 2000);
   };
 
-  const handleCopyMyDeviceCode = () => {
-    navigator.clipboard?.writeText(myDeviceCode);
+  const handleCopyMyDeviceCode = (codeOverride?: string) => {
+    const codeToCopy = codeOverride || activeShareCode;
+    if (!codeToCopy) {
+      setOnboardingMode('create');
+      setShowJoinConsentModal(true);
+      return;
+    }
+    navigator.clipboard?.writeText(codeToCopy);
     setCopiedDeviceCode(true);
     setTimeout(() => setCopiedDeviceCode(false), 2000);
   };
 
   const handleOpenGeneralShareModal = () => {
+    if (!activeShareCode) {
+      setOnboardingMode('create');
+      setShowJoinConsentModal(true);
+      return;
+    }
     setShareLinkContext(null);
     setShowShareLinkModal(true);
   };
@@ -1995,37 +2064,55 @@ export default function App() {
 
           {/* Per-Device Unique Code & Family Integration Bar */}
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-2.5 py-1 rounded-md">
-              <span className="text-slate-500 dark:text-slate-400">
-                Kode Saya:
-              </span>
-              <span className="font-mono tabular-nums font-bold text-sky-600 dark:text-sky-400">
-                {myDeviceCode}
-              </span>
-              <button
-                type="button"
-                onClick={handleCopyMyDeviceCode}
-                className="ml-1 text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 transition-colors"
-                title="Salin Kode Perangkat Saya"
-              >
-                {copiedDeviceCode ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-              </button>
+            {activeShareCode ? (
+              <div className="flex items-center gap-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-2.5 py-1 rounded-md">
+                <span className="text-slate-500 dark:text-slate-400">
+                  {myDeviceCode && circleCode === myDeviceCode
+                    ? 'Kode Unik Saya:'
+                    : 'Terhubung ke Kode:'}
+                </span>
+                <span className="font-mono tabular-nums font-bold text-sky-600 dark:text-sky-400">
+                  {activeShareCode}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleCopyMyDeviceCode(activeShareCode)}
+                  className="ml-1 text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 transition-colors"
+                  title="Salin Kode Unik"
+                >
+                  {copiedDeviceCode ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingNewCode('');
+                    setOnboardingMode('create');
+                    setShowJoinConsentModal(true);
+                  }}
+                  className="ml-1 pl-1.5 border-l border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-500 hover:text-sky-600 dark:hover:text-sky-400 transition-colors"
+                  title="Buat kode unik baru"
+                >
+                  Buat Baru
+                </button>
+              </div>
+            ) : (
               <button
                 type="button"
                 onClick={() => {
+                  setPendingNewCode('');
                   setOnboardingMode('create');
                   setShowJoinConsentModal(true);
                 }}
-                className="ml-1 pl-1.5 border-l border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-500 hover:text-sky-600 dark:hover:text-sky-400 transition-colors"
-                title="Buat kode baru atau gabung kode lain"
+                className="px-2.5 py-1 bg-sky-600 hover:bg-sky-500 text-white rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
               >
-                Kode Baru
+                <Plus className="w-3.5 h-3.5" />
+                <span>Buat Kode / Gabung Kode</span>
               </button>
-            </div>
+            )}
 
             <form
               onSubmit={(e) => {
@@ -2055,10 +2142,10 @@ export default function App() {
               </button>
             </form>
 
-            {circleCode !== myDeviceCode && (
+            {myDeviceCode && circleCode && circleCode !== myDeviceCode && (
               <div className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200/80 dark:border-emerald-800/60 px-2 py-1 rounded-md">
                 <span className="font-medium">
-                  Keluarga: <strong className="font-mono">{circleCode}</strong>
+                  Kode Saya: <strong className="font-mono">{myDeviceCode}</strong>
                 </span>
                 <button
                   type="button"
@@ -2066,9 +2153,9 @@ export default function App() {
                     void handleConnectToFamilyCode(myDeviceCode);
                   }}
                   className="text-[10px] underline hover:text-rose-600 ml-1"
-                  title="Kembali ke lingkaran kode perangkat sendiri"
+                  title="Kembali ke kode unik saya sendiri"
                 >
-                  Reset
+                  Kembali
                 </button>
               </div>
             )}
@@ -3565,9 +3652,7 @@ export default function App() {
             requestId: shareLinkContext?.requestId,
             duration: shareLinkContext?.duration,
           });
-          const recipientLabel =
-            shareLinkContext?.targetName || 'Keluarga / Teman';
-          const waMessage = `Halo ${shareLinkContext?.targetName ? shareLinkContext.targetName : 'Keluarga'}, ayo gabung ke peta live *TrackFam* bareng saya (${myProfileName})!\n\nBisa pilih salah satu cara:\n1️⃣ Klik link otomatis ini:\n${inviteUrl}\n\n2️⃣ Atau buka TrackFam lalu masukkan *Kode Perangkat Saya*: *${myDeviceCode}*`;
+          const waMessage = `Halo ${shareLinkContext?.targetName ? shareLinkContext.targetName : 'Keluarga'}, ayo gabung ke peta live *TrackFam* bareng saya (${myProfileName})!\n\nBisa pilih salah satu cara:\n1️⃣ Klik link otomatis ini:\n${inviteUrl}\n\n2️⃣ Atau buka TrackFam lalu pilih *Gabung Kode* dan masukkan: *${activeShareCode}*`;
           const waUrl = `https://wa.me/?text=${encodeURIComponent(waMessage)}`;
 
           return (
@@ -3577,16 +3662,15 @@ export default function App() {
                   <div>
                     <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
                       <Share2 className="w-4 h-4 text-sky-500" />
-                      <span>Bagikan Kode Perangkat / Link Keluarga</span>
+                      <span>Bagikan Kode Unik / Link Keluarga</span>
                     </h3>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      Keluarga lain cukup masukkan{' '}
+                      User lain cukup masukkan kode{' '}
                       <strong className="font-mono text-sky-600 dark:text-sky-400">
-                        {myDeviceCode}
+                        {activeShareCode}
                       </strong>{' '}
-                      di kolom Gabung atau klik tautan di bawah — perangkat
-                      kalian langsung saling terintegrasi satu keluarga secara
-                      real-time.
+                      atau klik link di bawah agar langsung terintegrasi dan
+                      saling melihat posisi GPS secara real-time di beda perangkat.
                     </p>
                   </div>
                   <button
@@ -3599,19 +3683,19 @@ export default function App() {
                   </button>
                 </div>
 
-                {/* My Device Code & Active Circle Strip */}
+                {/* Active Share Code Strip */}
                 <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 rounded-xl flex items-center justify-between gap-3 text-xs">
                   <div>
                     <div className="text-slate-500 dark:text-slate-400">
-                      Kode Perangkat Saya
+                      Kode Unik Aktif
                     </div>
                     <div className="flex items-center gap-2 mt-0.5">
                       <span className="font-mono tabular-nums font-extrabold text-lg text-sky-600 dark:text-sky-400">
-                        {myDeviceCode}
+                        {activeShareCode}
                       </span>
                       <button
                         type="button"
-                        onClick={handleCopyMyDeviceCode}
+                        onClick={() => handleCopyMyDeviceCode(activeShareCode)}
                         className="px-2 py-0.5 text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded hover:bg-slate-100 text-slate-700 dark:text-slate-300"
                       >
                         {copiedDeviceCode ? 'Tersalin!' : 'Salin Kode'}
@@ -3620,10 +3704,10 @@ export default function App() {
                   </div>
                   <div className="text-right">
                     <div className="text-slate-500 dark:text-slate-400">
-                      Kode Lingkaran Aktif
+                      Status Integrasi
                     </div>
-                    <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
-                      {circleCode}
+                    <div className="font-semibold text-emerald-600 dark:text-emerald-400 mt-0.5">
+                      Siap Dibagikan
                     </div>
                   </div>
                 </div>
@@ -3685,7 +3769,7 @@ export default function App() {
                       if (typeof navigator.share === 'function') {
                         navigator
                           .share({
-                            title: `Gabung Keluarga TrackFam (${myDeviceCode})`,
+                            title: `Gabung Keluarga TrackFam (${activeShareCode})`,
                             text: waMessage,
                             url: inviteUrl,
                           })
@@ -3706,23 +3790,23 @@ export default function App() {
                 {/* How It Works Guide for Family Members */}
                 <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg space-y-1.5 text-[11px] text-slate-600 dark:text-slate-400">
                   <div className="font-semibold text-slate-800 dark:text-slate-200">
-                    Cara Terintegrasi Satu Keluarga (Tanpa Login):
+                    Cara Saling Terintegrasi di Beda Perangkat:
                   </div>
                   <ol className="list-decimal list-inside space-y-1">
                     <li>
-                      Setiap perangkat punya kode unik sendiri (kode HP ini:{' '}
+                      Bagikan kode unik{' '}
                       <strong className="font-mono text-sky-600 dark:text-sky-400">
-                        {myDeviceCode}
-                      </strong>
-                      ).
+                        {activeShareCode}
+                      </strong>{' '}
+                      atau link di atas ke user lain.
                     </li>
                     <li>
-                      Keluarga lain cukup <strong>klik link di atas</strong> ATAU{' '}
-                      <strong>masukkan kode {myDeviceCode}</strong> di kolom Gabung.
+                      User lain buka TrackFam → pilih <strong>Gabung Kode</strong>{' '}
+                      lalu masukkan kode atau klik link tersebut.
                     </li>
                     <li>
-                      Kedua HP langsung tergabung ke satu keluarga yang sama dan
-                      saling melihat posisi GPS, kecepatan & baterai real-time!
+                      Kedua perangkat langsung terintegrasi lewat Supabase Realtime
+                      dan bisa saling melihat posisi GPS secara langsung!
                     </li>
                   </ol>
                 </div>
@@ -3827,56 +3911,82 @@ export default function App() {
               className="space-y-3.5 text-xs"
             >
               {onboardingMode === 'create' ? (
-                <div className="p-3.5 bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/80 dark:border-sky-800/50 rounded-xl space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-semibold text-sky-800 dark:text-sky-300">
-                      Kode Unik Perangkat Anda
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const fresh = generateFreshDeviceCode();
-                        setMyDeviceCode(fresh);
-                        localStorage.setItem('trackfam_device_code', fresh);
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:underline"
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                      Acak Kode Baru
-                    </button>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-800/70 rounded-lg px-3 py-2">
-                    <span className="font-mono text-lg font-extrabold tracking-widest text-sky-600 dark:text-sky-400">
-                      {myDeviceCode}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handleCopyMyDeviceCode}
-                      className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md text-[11px] font-semibold flex items-center gap-1 transition-colors"
-                    >
-                      {copiedDeviceCode ? (
-                        <>
-                          <Check className="w-3 h-3 text-emerald-500" />
-                          <span>Tersalin</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3 h-3" />
-                          <span>Salin</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                    Bagikan kode ini atau link undangan ke anggota keluarga.
-                    Siapa pun yang memasukkan kode ini akan otomatis terintegrasi
-                    ke peta Anda.
-                  </p>
+                <div className="p-3.5 bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/80 dark:border-sky-800/50 rounded-xl space-y-2.5">
+                  {pendingNewCode ? (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-sky-800 dark:text-sky-300">
+                          Kode Unik Baru Siap Digunakan
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const fresh = generateFreshDeviceCode();
+                            setPendingNewCode(fresh);
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:underline"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          Acak Ulang
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-800/70 rounded-lg px-3 py-2">
+                        <span className="font-mono text-lg font-extrabold tracking-widest text-sky-600 dark:text-sky-400">
+                          {pendingNewCode}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyMyDeviceCode(pendingNewCode)}
+                          className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                        >
+                          {copiedDeviceCode ? (
+                            <>
+                              <Check className="w-3 h-3 text-emerald-500" />
+                              <span>Tersalin</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              <span>Salin</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                        Setelah klik tombol di bawah, kode{' '}
+                        <strong className="font-mono text-sky-600 dark:text-sky-400">
+                          {pendingNewCode}
+                        </strong>{' '}
+                        akan aktif di Supabase dan bisa langsung Anda bagikan ke
+                        user lain.
+                      </p>
+                    </>
+                  ) : (
+                    <div className="space-y-2.5 text-center py-1">
+                      <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                        Belum ada kode unik di perangkat ini
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Klik tombol di bawah untuk membuat kode unik baru yang
+                        nantinya dapat Anda bagikan ke user lain.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPendingNewCode(generateFreshDeviceCode());
+                        }}
+                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Generate Kode Unik Baru</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="p-3.5 bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-800/50 rounded-xl space-y-2.5">
                   <label className="font-semibold text-emerald-800 dark:text-emerald-300 block">
-                    Masukkan Kode Perangkat atau Tempel Link Undangan
+                    Masukkan Kode Unik User Lain atau Tempel Link Undangan
                   </label>
                   <input
                     type="text"
@@ -3925,12 +4035,14 @@ export default function App() {
                       <strong className="font-mono text-slate-700 dark:text-slate-200">
                         {extractConnectCode(connectCodeInput)}
                       </strong>
-                      . Posisi GPS akan langsung sinkron saat pemilik kode aktif.
+                      . Posisi GPS akan langsung sinkron lintas perangkat lewat
+                      Supabase.
                     </p>
                   ) : (
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Kode perangkat Anda sendiri ({myDeviceCode}) akan tetap
-                      tersimpan dan otomatis tergabung dengan pemilik kode tujuan.
+                      Tidak perlu membuat kode sendiri — masukkan kode unik milik
+                      keluarga/teman agar langsung saling melihat di peta walau
+                      beda perangkat.
                     </p>
                   )}
                 </div>
@@ -4007,20 +4119,21 @@ export default function App() {
                     {isJoiningSubmitting
                       ? 'Menghubungkan & Mengintegrasikan...'
                       : onboardingMode === 'create'
-                        ? `Buat Kode ${myDeviceCode} & Aktifkan GPS`
+                        ? pendingNewCode
+                          ? `Simpan Kode ${pendingNewCode} & Aktifkan GPS`
+                          : 'Buat Kode Unik & Aktifkan GPS'
                         : 'Gabung & Terintegrasi Sekarang'}
                   </span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    localStorage.setItem('lacakkita_onboarded', 'true');
-                    setShowJoinConsentModal(false);
-                  }}
-                  className="w-full py-1.5 text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
-                >
-                  Lewati & Lihat Peta Saja
-                </button>
+                {activeShareCode && (
+                  <button
+                    type="button"
+                    onClick={() => setShowJoinConsentModal(false)}
+                    className="w-full py-1.5 text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+                  >
+                    Kembali ke Peta
+                  </button>
+                )}
               </div>
             </form>
           </div>

@@ -104,10 +104,11 @@ export function mergeMembersIntoCircle(
 export async function fetchCircleFromSupabase(
   circleCode: string
 ): Promise<CircleRoomState | null> {
+  const normalized = circleCode.trim().toUpperCase();
+  if (!normalized) return null;
   await ensureSupabaseInitialized();
   const supabase = getSupabaseClient();
   if (!supabase) return null;
-  const normalized = circleCode.trim().toUpperCase();
 
   try {
     const [circleRes, membersRes] = await Promise.all([
@@ -417,7 +418,10 @@ export async function connectToDeviceCodeInSupabase(
     }
 
     // 2. Move my device (and any members already connected with myOldCircleCode) into resolvedCircleCode so both families/devices merge seamlessly
-    const orFilters = [`device_code.eq.${cleanedMyDevice}`];
+    const orFilters: string[] = [];
+    if (cleanedMyDevice) {
+      orFilters.push(`device_code.eq.${cleanedMyDevice}`);
+    }
     if (myMemberId) {
       orFilters.push(`member_id.eq.${myMemberId}`);
     }
@@ -425,23 +429,25 @@ export async function connectToDeviceCodeInSupabase(
       orFilters.push(`circle_code.eq.${cleanedOldCircle}`);
     }
 
-    const {error: moveErr} = await supabase
-      .from('trackfam_members')
-      .update({
-        circle_code: resolvedCircleCode,
-        joined_via_code: cleanedTarget,
-        updated_at: new Date().toISOString(),
-      })
-      .or(orFilters.join(','));
-
-    if (moveErr) {
-      await supabase
+    if (orFilters.length > 0) {
+      const {error: moveErr} = await supabase
         .from('trackfam_members')
         .update({
           circle_code: resolvedCircleCode,
+          joined_via_code: cleanedTarget,
           updated_at: new Date().toISOString(),
         })
         .or(orFilters.join(','));
+
+      if (moveErr) {
+        await supabase
+          .from('trackfam_members')
+          .update({
+            circle_code: resolvedCircleCode,
+            updated_at: new Date().toISOString(),
+          })
+          .or(orFilters.join(','));
+      }
     }
 
     // Also ensure any member whose device_code === cleanedTarget has circle_code === resolvedCircleCode
@@ -473,10 +479,11 @@ export async function syncCircleToSupabase(
     joinedViaCode?: string;
   }
 ): Promise<void> {
+  const normalized = circle.circleCode.trim().toUpperCase();
+  if (!normalized) return;
   await ensureSupabaseInitialized();
   const supabase = getSupabaseClient();
   if (!supabase) return;
-  const normalized = circle.circleCode.trim().toUpperCase();
 
   // 1. Broadcast immediately over Supabase Realtime Channel for instant peer-to-peer sync
   const ch = activeChannels.get(normalized);
@@ -609,9 +616,12 @@ export function subscribeToSupabaseCircle(
   },
   onCircleUpdate: (updatedCircle: CircleRoomState) => void
 ): () => void {
+  const normalized = circleCode.trim().toUpperCase();
+  if (!normalized) {
+    return () => {};
+  }
   let cancelled = false;
   let cleanupFn: (() => void) | null = null;
-  const normalized = circleCode.trim().toUpperCase();
 
   void ensureSupabaseInitialized().then(() => {
     if (cancelled) return;
